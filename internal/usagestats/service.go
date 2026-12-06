@@ -43,11 +43,17 @@ type Service struct {
 
 	cfg        atomic.Pointer[settings]
 	generation atomic.Uint64
+	// lastEnabled is the last enabled config. Usage accepted while it was active is still flushed to its
+	// store after usage stats are disabled.
+	lastEnabled atomic.Pointer[settings]
 
 	mu      sync.Mutex
 	pending map[cell]Counters
-	dropped int64
-	kick    chan struct{}
+	// inflight is the number of cells a running flush has taken out of pending. They come back on
+	// failure, so the cap counts them too.
+	inflight int
+	dropped  int64
+	kick     chan struct{}
 	// softCap triggers an early flush; hardCap drops new cells instead of growing.
 	softCap, hardCap int
 
@@ -69,6 +75,9 @@ type Service struct {
 	stopRun context.CancelFunc
 
 	lastWarn atomic.Int64
+
+	// testHookAfterSwap runs in Flush after pending was taken and before the write (tests only).
+	testHookAfterSwap func()
 }
 
 // Option configures a Service.
@@ -158,6 +167,9 @@ func (s *Service) Apply(cfg *config.Config) {
 		}
 	}
 	s.cfg.Store(next)
+	if next.enabled {
+		s.lastEnabled.Store(next)
+	}
 	s.cache.clear()
 }
 
@@ -195,7 +207,7 @@ func (s *Service) ingest(ev Event) {
 	k, c := cellFor(ev)
 	s.mu.Lock()
 	existing, ok := s.pending[k]
-	if !ok && len(s.pending) >= s.hardCap {
+	if !ok && len(s.pending)+s.inflight >= s.hardCap {
 		s.dropped++
 		s.mu.Unlock()
 		s.warn("usage-stats: pending cap reached, dropping usage until the next flush succeeds", nil)
@@ -257,6 +269,9 @@ func (s *Service) run(ctx context.Context) {
 	}
 }
 
+// HasPending reports whether accepted usage is waiting to be flushed.
+func (s *Service) HasPending() bool { return s.pendingCount() > 0 }
+
 // Running reports whether the flusher started by Start is running (FlushOnShutdown stops it).
 func (s *Service) Running() bool {
 	s.runMu.Lock()
@@ -272,7 +287,13 @@ func (s *Service) Flush() (err error) {
 		}
 	}()
 	set := s.cfg.Load()
-	if !set.enabled || set.store == nil {
+	if !set.enabled {
+		// Disabled: drain what was accepted while enabled into that config's store, prune nothing.
+		if set = s.lastEnabled.Load(); set == nil || s.pendingCount() == 0 {
+			return nil
+		}
+	}
+	if set.store == nil {
 		return nil
 	}
 	s.flushMu.Lock()
@@ -281,16 +302,25 @@ func (s *Service) Flush() (err error) {
 	s.mu.Lock()
 	cells := s.pending
 	s.pending = make(map[cell]Counters, len(cells))
+	s.inflight = len(cells)
 	dropped := s.dropped
 	s.dropped = 0
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.inflight = 0
+		s.mu.Unlock()
+	}()
+	if s.testHookAfterSwap != nil {
+		s.testHookAfterSwap()
+	}
 	if dropped > 0 {
 		log.WithField("dropped", dropped).Warn("usage-stats: usage records were dropped because pending was full")
 	}
 
 	now := s.now()
 	opts := writeOpts{dropBeforeImportUntil: true}
-	prune := s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= pruneEvery
+	prune := set.enabled && (s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= pruneEvery)
 	for g := G5m; g < numGranularities; g++ {
 		if r := set.retention[g]; r > 0 {
 			cutoff := now.Add(-r).Unix()
@@ -311,7 +341,7 @@ func (s *Service) Flush() (err error) {
 	}
 	res, err := set.store.write(cells, opts)
 	if err != nil {
-		s.restore(cells)
+		s.restore(cells) // pending + restored stays within the cap: arrivals counted the in-flight cells
 		return err
 	}
 	if prune {
@@ -335,12 +365,13 @@ func (s *Service) restore(cells map[cell]Counters) {
 		existing.Add(c)
 		s.pending[k] = existing
 	}
+	s.inflight = 0
 }
 
 // FlushOnShutdown flushes pending counters, retrying until ctx ends. Call it after the usage manager
 // has delivered its queued records.
 func (s *Service) FlushOnShutdown(ctx context.Context) {
-	if !s.Enabled() {
+	if !s.Enabled() && s.pendingCount() == 0 {
 		return
 	}
 	s.runMu.Lock()
@@ -365,7 +396,7 @@ func (s *Service) FlushOnShutdown(ctx context.Context) {
 	}
 }
 
-// pendingCount returns the number of pending cells (tests).
+// pendingCount returns the number of pending cells.
 func (s *Service) pendingCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

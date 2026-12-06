@@ -80,7 +80,7 @@ func stopUsageAndFlushBudgets(ctx context.Context, manager *usage.Manager, wait 
 	manager.Stop()
 	engine := budget.Default()
 	stats := usagestats.Default()
-	statsActive := stats.Enabled() && stats.Running()
+	statsActive := stats.Running() && (stats.Enabled() || stats.HasPending())
 	if !engine.Enabled() && !engine.HasCounters() && !statsActive {
 		return true
 	}
