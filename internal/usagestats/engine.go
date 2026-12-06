@@ -60,10 +60,22 @@ type Windows struct {
 	ThirtyDays Totals `json:"30d"`
 }
 
+// Effective is the range the numbers actually cover: from and to rounded out to the finest bucket
+// still retained at each edge (5m unless that level has expired there).
+type Effective struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+func effective(lo, hi int64) Effective {
+	return Effective{From: formatTime(time.Unix(lo, 0)), To: formatTime(time.Unix(hi, 0))}
+}
+
 // SummaryResponse is the /summary body.
 type SummaryResponse struct {
 	From        string     `json:"from"`
 	To          string     `json:"to"`
+	Effective   Effective  `json:"effective"`
 	Granularity string     `json:"granularity"`
 	Estimate    bool       `json:"estimate"`
 	Totals      Totals     `json:"totals"`
@@ -82,13 +94,14 @@ type Series struct {
 
 // TimeseriesResponse is the /timeseries body.
 type TimeseriesResponse struct {
-	From        string   `json:"from"`
-	To          string   `json:"to"`
-	Granularity string   `json:"granularity"`
-	Metric      string   `json:"metric"`
-	Estimate    bool     `json:"estimate"`
-	Buckets     []string `json:"buckets"`
-	Series      []Series `json:"series"`
+	From        string    `json:"from"`
+	To          string    `json:"to"`
+	Effective   Effective `json:"effective"`
+	Granularity string    `json:"granularity"`
+	Metric      string    `json:"metric"`
+	Estimate    bool      `json:"estimate"`
+	Buckets     []string  `json:"buckets"`
+	Series      []Series  `json:"series"`
 }
 
 // BudgetInfo is the budget view of a key row.
@@ -124,6 +137,7 @@ type LeaderboardRow struct {
 type LeaderboardResponse struct {
 	From        string           `json:"from"`
 	To          string           `json:"to"`
+	Effective   Effective        `json:"effective"`
 	Granularity string           `json:"granularity"`
 	Estimate    bool             `json:"estimate"`
 	Totals      Totals           `json:"totals"`
@@ -264,21 +278,30 @@ func (s *Service) withReader(q Query, fn func(r *reader) error) error {
 	}
 	s.flushMu.RLock()
 	defer s.flushMu.RUnlock()
-	importUntil := s.importUntil.Load()
 	s.mu.Lock()
-	pending := make([]pendingCell, 0, len(s.pending))
+	snapshot := make([]pendingCell, 0, len(s.pending))
 	for k, c := range s.pending {
-		if importUntil != 0 && k.start < importUntil {
-			continue
-		}
-		pending = append(pending, pendingCell{start: k.start, suffix: string(encodeKey(0, k.dims)[8:]), c: c})
+		snapshot = append(snapshot, pendingCell{start: k.start, suffix: string(encodeKey(0, k.dims)[8:]), c: c})
 	}
 	s.mu.Unlock()
 	return set.store.read(func(tx *bbolt.Tx) error {
+		meta := readMeta(tx)
+		// import_until is read in this transaction: a backfill that ran since the last flush owns the
+		// range before it, and the next flush will drop pending cells there, so the query does too.
+		until := s.importUntil.Load()
+		if u := meta.importUntil.Unix(); !meta.importUntil.IsZero() && u > until {
+			until = u
+		}
+		pending := snapshot[:0]
+		for _, p := range snapshot {
+			if until == 0 || p.start >= until {
+				pending = append(pending, p)
+			}
+		}
 		r := &reader{
 			set:     set,
 			tx:      tx,
-			meta:    readMeta(tx),
+			meta:    meta,
 			pending: pending,
 			now:     s.now(),
 			filter:  newFilter(q, set),
@@ -354,43 +377,50 @@ func (r *reader) scanAligned(g Granularity, lo, hi int64, all bool, fn scanFn) {
 	}
 }
 
-// scan calls fn for each level-g cell whose bucket overlaps [from, to) (from is floored to g).
-func (r *reader) scan(g Granularity, from, to time.Time, all bool, fn scanFn) {
-	r.scanAligned(g, g.Floor(from.Unix()), to.Unix(), all, fn)
-}
-
 // usable reports whether level g still holds buckets that start at lo.
 func (r *reader) usable(g Granularity, lo int64) bool {
 	ret := r.set.retention[g]
 	return ret <= 0 || lo >= r.now.Add(-ret).Unix()
 }
 
-// scanTotals visits the same data as scan(g, from, to) but reads whole hours and days from the
-// coarser levels, so a range total touches far fewer rows. The bucket start passed to fn is that of
-// the level actually read. Use it only where per-bucket values are not needed.
-func (r *reader) scanTotals(g Granularity, from, to time.Time, all bool, fn scanFn) {
-	lo := g.Floor(from.Unix())
-	hi := ceilTo(g, to.Unix())
-	r.scanExact(g, lo, hi, all, fn)
+// effectiveRange returns the range the store can answer exactly for [from, to): from is floored and
+// to is ceiled to the finest level still retained at that edge (5m unless it has expired there).
+func (r *reader) effectiveRange(from, to time.Time) (lo, hi int64) {
+	gLo := G5m
+	for gLo < G1d && !r.usable(gLo, gLo.Floor(from.Unix())) {
+		gLo++
+	}
+	gHi := G5m
+	for gHi < G1d && !r.usable(gHi, gHi.Floor(to.Unix()-1)) {
+		gHi++
+	}
+	return gLo.Floor(from.Unix()), ceilTo(gHi, to.Unix())
 }
 
-func (r *reader) scanExact(g Granularity, lo, hi int64, all bool, fn scanFn) {
+// cover visits every cell of [lo, hi) exactly once. Each part is read from the coarsest level, up to
+// top, whose buckets fit in the range whole, so partial edges come from finer levels and no event
+// outside [lo, hi) is counted. fn receives the start of the top-level bucket that holds the cell.
+func (r *reader) cover(top Granularity, lo, hi int64, all bool, fn scanFn) {
+	r.coverLevel(top, top, lo, hi, all, fn)
+}
+
+func (r *reader) coverLevel(top, g Granularity, lo, hi int64, all bool, fn scanFn) {
 	if lo >= hi {
 		return
 	}
-	if g == G1d || !r.usable(g+1, lo) {
-		r.scanAligned(g, lo, hi, all, fn)
+	emit := func(start int64, d *dimInfo, c *Counters) { fn(top.Floor(start), d, c) }
+	if g == G5m {
+		r.scanAligned(G5m, lo, hi, all, emit)
 		return
 	}
-	coarse := g + 1
-	cLo, cHi := ceilTo(coarse, lo), coarse.Floor(hi)
-	if cLo >= cHi {
-		r.scanAligned(g, lo, hi, all, fn)
+	cLo, cHi := ceilTo(g, lo), g.Floor(hi)
+	if cLo >= cHi || !r.usable(g, cLo) {
+		r.coverLevel(top, g-1, lo, hi, all, fn)
 		return
 	}
-	r.scanAligned(g, lo, cLo, all, fn)
-	r.scanExact(coarse, cLo, cHi, all, fn)
-	r.scanAligned(g, cHi, hi, all, fn)
+	r.coverLevel(top, g-1, lo, cLo, all, fn)
+	r.scanAligned(g, cLo, cHi, all, emit)
+	r.coverLevel(top, g-1, cHi, hi, all, fn)
 }
 
 // ceilTo rounds ts up to a level-g bucket boundary.
@@ -451,7 +481,8 @@ func (s *Service) summary(q Query) (*SummaryResponse, error) {
 	err := s.withReader(q, func(r *reader) error {
 		g := r.granularity(q.Granularity, q.From, q.To)
 		var total acc
-		r.scanTotals(g, q.From, q.To, true, func(_ int64, d *dimInfo, c *Counters) {
+		lo, hi := r.effectiveRange(q.From, q.To)
+		r.cover(G1d, lo, hi, true, func(_ int64, d *dimInfo, c *Counters) {
 			if d.matched {
 				total.add(r.pricer, d, c)
 			}
@@ -469,7 +500,7 @@ func (s *Service) summary(q Query) (*SummaryResponse, error) {
 
 		day0 := time.Unix(G1d.Floor(r.now.Unix()), 0).UTC()
 		var today, week, month acc
-		r.scan(G1d, day0.AddDate(0, 0, -29), r.now.Add(time.Second), false, func(start int64, d *dimInfo, c *Counters) {
+		r.scanAligned(G1d, day0.AddDate(0, 0, -29).Unix(), r.now.Unix()+1, false, func(start int64, d *dimInfo, c *Counters) {
 			month.add(r.pricer, d, c)
 			if start >= day0.AddDate(0, 0, -6).Unix() {
 				week.add(r.pricer, d, c)
@@ -491,7 +522,7 @@ func (s *Service) summary(q Query) (*SummaryResponse, error) {
 			}
 		}
 		out = &SummaryResponse{
-			From: formatTime(q.From), To: formatTime(q.To), Granularity: g.String(), Estimate: true,
+			From: formatTime(q.From), To: formatTime(q.To), Effective: effective(lo, hi), Granularity: g.String(), Estimate: true,
 			Totals:     total.totals(),
 			Windows:    Windows{Today: today.totals(), SevenDays: week.totals(), ThirtyDays: month.totals()},
 			Dimensions: Dimensions{Keys: refs, Models: sortedSet(seen[1]), Providers: sortedSet(seen[2]), Efforts: sortedSet(seen[3])},
@@ -557,7 +588,8 @@ func (s *Service) timeseries(q Query) (*TimeseriesResponse, error) {
 		series := make(map[string][]float64)
 		var lastID string
 		var last []float64
-		r.scan(g, q.From, q.To, false, func(start int64, d *dimInfo, c *Counters) {
+		lo, hi := r.effectiveRange(q.From, q.To)
+		r.cover(g, lo, hi, false, func(start int64, d *dimInfo, c *Counters) {
 			id := "total"
 			if idx >= 0 {
 				id = d.parts[idx]
@@ -602,7 +634,7 @@ func (s *Service) timeseries(q Query) (*TimeseriesResponse, error) {
 			list = append(list[:q.Top:q.Top], other)
 		}
 		out = &TimeseriesResponse{
-			From: formatTime(q.From), To: formatTime(q.To), Granularity: g.String(), Metric: q.Metric,
+			From: formatTime(q.From), To: formatTime(q.To), Effective: effective(lo, hi), Granularity: g.String(), Metric: q.Metric,
 			Estimate: true, Buckets: buckets, Series: list,
 		}
 		return nil
@@ -635,7 +667,8 @@ func (s *Service) leaderboard(q Query) (*LeaderboardResponse, error) {
 		g := r.granularity(q.Granularity, q.From, q.To)
 		groups := make(map[string]*acc)
 		var total acc
-		r.scanTotals(g, q.From, q.To, false, func(_ int64, d *dimInfo, c *Counters) {
+		lo, hi := r.effectiveRange(q.From, q.To)
+		r.cover(G1d, lo, hi, false, func(_ int64, d *dimInfo, c *Counters) {
 			a := groups[d.parts[idx]]
 			if a == nil {
 				a = &acc{}
@@ -648,7 +681,8 @@ func (s *Service) leaderboard(q Query) (*LeaderboardResponse, error) {
 		// tokensBy sums total tokens (and cost) per listed group over another window.
 		tokensBy := func(from, to time.Time) map[string]*PreviousTotals {
 			res := make(map[string]*PreviousTotals)
-			r.scanTotals(r.granularity("auto", from, to), from, to, false, func(_ int64, d *dimInfo, c *Counters) {
+			wLo, wHi := r.effectiveRange(from, to)
+			r.cover(G1d, wLo, wHi, false, func(_ int64, d *dimInfo, c *Counters) {
 				id := d.parts[idx]
 				if _, ok := groups[id]; !ok {
 					return
@@ -673,9 +707,10 @@ func (s *Service) leaderboard(q Query) (*LeaderboardResponse, error) {
 		rows := make([]LeaderboardRow, 0, len(groups))
 		for id, a := range groups {
 			row := LeaderboardRow{ID: id, Label: r.label(q.GroupBy, id), Totals: a.totals()}
-			row.ShareTokens = share(float64(row.TotalTokens), float64(totals.TotalTokens))
-			row.ShareCost = share(row.EstCostUSD, totals.EstCostUSD)
-			row.ShareWeighted = share(row.WeightedTokens, totals.WeightedTokens)
+			// Shares divide the unrounded sums, so tiny costs do not round to a zero share.
+			row.ShareTokens = share(float64(a.TotalTokens), float64(total.TotalTokens))
+			row.ShareCost = share(a.cost, total.cost)
+			row.ShareWeighted = share(a.weighted, total.weighted)
 			if p := previous[id]; p != nil {
 				row.Previous = PreviousTotals{TotalTokens: p.TotalTokens, EstCostUSD: round(p.EstCostUSD, 6)}
 			}
@@ -705,7 +740,7 @@ func (s *Service) leaderboard(q Query) (*LeaderboardResponse, error) {
 			rows = rows[:q.Limit]
 		}
 		out = &LeaderboardResponse{
-			From: formatTime(q.From), To: formatTime(q.To), Granularity: g.String(), Estimate: true,
+			From: formatTime(q.From), To: formatTime(q.To), Effective: effective(lo, hi), Granularity: g.String(), Estimate: true,
 			Totals: totals, Rows: rows,
 		}
 		return nil

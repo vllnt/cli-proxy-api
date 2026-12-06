@@ -379,9 +379,11 @@ func TestDisabledServiceIgnoresUsageAndRefusesQueries(t *testing.T) {
 	}
 }
 
-func TestScanTotalsMatchesFineScan(t *testing.T) {
+func TestCoverMatchesFineScan(t *testing.T) {
 	clock := newFakeClock("2026-12-05T12:00:00Z")
-	s := newTestService(t, clock, nil)
+	s := newTestService(t, clock, func(u *config.UsageStatsConfig) {
+		u.Retention = config.UsageStatsRetention{FiveMinute: "0", Hourly: "0", Daily: "0"}
+	})
 	rng := rand.New(rand.NewSource(7))
 	start := mustTime(t, "2026-12-01T00:00:00Z")
 	for i := 0; i < 3000; i++ {
@@ -396,12 +398,22 @@ func TestScanTotalsMatchesFineScan(t *testing.T) {
 		for i := 0; i < 200; i++ {
 			from := start.Add(time.Duration(rng.Int63n(int64(4 * 24 * time.Hour))))
 			to := from.Add(time.Duration(1 + rng.Int63n(int64(36*time.Hour))))
-			for g := G5m; g < numGranularities; g++ {
-				var fine, coarse Counters
-				r.scan(g, from, to, false, func(_ int64, _ *dimInfo, c *Counters) { fine.Add(*c) })
-				r.scanTotals(g, from, to, false, func(_ int64, _ *dimInfo, c *Counters) { coarse.Add(*c) })
+			lo, hi := r.effectiveRange(from, to)
+			if lo != G5m.Floor(from.Unix()) || hi != ceilTo(G5m, to.Unix()) {
+				t.Fatalf("effective range with full retention must be 5m-aligned: %d %d", lo, hi)
+			}
+			var fine Counters
+			r.scanAligned(G5m, lo, hi, false, func(_ int64, _ *dimInfo, c *Counters) { fine.Add(*c) })
+			for top := G5m; top < numGranularities; top++ {
+				var coarse Counters
+				r.cover(top, lo, hi, false, func(start int64, _ *dimInfo, c *Counters) {
+					if start != top.Floor(start) || start < top.Floor(lo) || start >= hi {
+						t.Fatalf("bucket start %d outside the %s buckets of [%d, %d)", start, top, lo, hi)
+					}
+					coarse.Add(*c)
+				})
 				if fine != coarse {
-					t.Fatalf("%s [%s, %s): fine %+v != coarse %+v", g, from, to, fine, coarse)
+					t.Fatalf("%s [%s, %s): fine %+v != cover %+v", top, from, to, fine, coarse)
 				}
 			}
 		}

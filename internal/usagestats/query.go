@@ -210,7 +210,7 @@ func oneOf(v string, options ...string) bool {
 }
 
 // chooseGranularity resolves the requested granularity for [from, to) and falls back to a coarser
-// level while from is older than the level's retention cutoff.
+// level while the bucket holding from starts before the level's retention cutoff.
 func chooseGranularity(requested string, from, to, now time.Time, retention [numGranularities]time.Duration) Granularity {
 	g, ok := ParseGranularity(requested)
 	if !ok {
@@ -223,7 +223,8 @@ func chooseGranularity(requested string, from, to, now time.Time, retention [num
 			g = G1d
 		}
 	}
-	for g < G1d && retention[g] > 0 && from.Before(now.Add(-retention[g])) {
+	// The first bucket starts at g.Floor(from); it must still be retained, not just from itself.
+	for g < G1d && retention[g] > 0 && g.Floor(from.Unix()) < now.Add(-retention[g]).Unix() {
 		g++
 	}
 	return g
