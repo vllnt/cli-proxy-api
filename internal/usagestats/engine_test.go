@@ -398,13 +398,13 @@ func TestCoverMatchesFineScan(t *testing.T) {
 		for i := 0; i < 200; i++ {
 			from := start.Add(time.Duration(rng.Int63n(int64(4 * 24 * time.Hour))))
 			to := from.Add(time.Duration(1 + rng.Int63n(int64(36*time.Hour))))
-			lo, hi := r.effectiveRange(from, to)
-			if lo != G5m.Floor(from.Unix()) || hi != ceilTo(G5m, to.Unix()) {
-				t.Fatalf("effective range with full retention must be 5m-aligned: %d %d", lo, hi)
-			}
+			lo, hi := G5m.Floor(from.Unix()), ceilTo(G5m, to.Unix())
 			var fine Counters
 			r.scanAligned(G5m, lo, hi, false, func(_ int64, _ *dimInfo, c *Counters) { fine.Add(*c) })
 			for top := G5m; top < numGranularities; top++ {
+				if eLo, eHi := r.effectiveRange(top, from, to); eLo != lo || eHi != hi {
+					t.Fatalf("effective range with full retention must be 5m-aligned: %d %d", eLo, eHi)
+				}
 				var coarse Counters
 				r.cover(top, lo, hi, false, func(start int64, _ *dimInfo, c *Counters) {
 					if start != top.Floor(start) || start < top.Floor(lo) || start >= hi {

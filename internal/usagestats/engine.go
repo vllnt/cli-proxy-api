@@ -383,44 +383,90 @@ func (r *reader) usable(g Granularity, lo int64) bool {
 	return ret <= 0 || lo >= r.now.Add(-ret).Unix()
 }
 
-// effectiveRange returns the range the store can answer exactly for [from, to): from is floored and
-// to is ceiled to the finest level still retained at that edge (5m unless it has expired there).
-func (r *reader) effectiveRange(from, to time.Time) (lo, hi int64) {
-	gLo := G5m
-	for gLo < G1d && !r.usable(gLo, gLo.Floor(from.Unix())) {
-		gLo++
-	}
-	gHi := G5m
-	for gHi < G1d && !r.usable(gHi, gHi.Floor(to.Unix()-1)) {
-		gHi++
-	}
-	return gLo.Floor(from.Unix()), ceilTo(gHi, to.Unix())
+// segment is one aligned part of a range, read whole from level g. side tells which edge of the range
+// the part belongs to: -1 the from edge, +1 the to edge, 0 both (no coarser bucket fits in the range).
+type segment struct {
+	g      Granularity
+	lo, hi int64
+	side   int8
 }
 
-// cover visits every cell of [lo, hi) exactly once. Each part is read from the coarsest level, up to
-// top, whose buckets fit in the range whole, so partial edges come from finer levels and no event
-// outside [lo, hi) is counted. fn receives the start of the top-level bucket that holds the cell.
+// segments splits the 5m-aligned [lo, hi) into parts read from the coarsest retained level, up to top,
+// whose buckets fit in the range whole. Partial coarse buckets at the edges come from finer levels.
+func (r *reader) segments(top Granularity, lo, hi int64) []segment {
+	var out []segment
+	var split func(g Granularity, lo, hi int64, side int8)
+	split = func(g Granularity, lo, hi int64, side int8) {
+		if lo >= hi {
+			return
+		}
+		if g == G5m {
+			out = append(out, segment{g: G5m, lo: lo, hi: hi, side: side})
+			return
+		}
+		cLo, cHi := ceilTo(g, lo), g.Floor(hi)
+		if cLo >= cHi || !r.usable(g, cLo) {
+			split(g-1, lo, hi, side)
+			return
+		}
+		left, right := side, side
+		if side == 0 {
+			left, right = -1, 1
+		}
+		split(g-1, lo, cLo, left)
+		out = append(out, segment{g: g, lo: cLo, hi: cHi, side: side})
+		split(g-1, cHi, hi, right)
+	}
+	split(top, lo, hi, 0)
+	return out
+}
+
+// effectiveRange returns the range that cover(top, ...) answers exactly for [from, to). It starts at
+// [floor_5m(from), ceil_5m(to)); wherever a part would need buckets that retention already removed, the
+// edge holding that part is widened to the next coarser bucket, so no expired level is read as if
+// complete. Where no level holds the data any more, the range starts after it instead.
+func (r *reader) effectiveRange(top Granularity, from, to time.Time) (lo, hi int64) {
+	lo, hi = G5m.Floor(from.Unix()), ceilTo(G5m, to.Unix())
+	for i := 0; i < 4*int(numGranularities) && lo < hi; i++ {
+		var bad *segment
+		segs := r.segments(top, lo, hi)
+		for j := range segs {
+			if !r.usable(segs[j].g, segs[j].lo) {
+				bad = &segs[j]
+				break
+			}
+		}
+		if bad == nil {
+			return lo, hi
+		}
+		nLo, nHi := lo, hi
+		if bad.g < top {
+			next := bad.g + 1
+			if bad.side < 0 || (bad.side == 0 && next.Floor(lo) != lo) {
+				nLo = next.Floor(lo)
+			} else {
+				nHi = ceilTo(next, hi)
+			}
+		}
+		if nLo == lo && nHi == hi {
+			nLo = ceilTo(bad.g, r.now.Add(-r.set.retention[bad.g]).Unix())
+		}
+		lo, hi = nLo, nHi
+	}
+	if lo > hi {
+		lo = hi
+	}
+	return lo, hi
+}
+
+// cover visits every cell of [lo, hi) exactly once, reading each part from the level segments picks.
+// Pass a range from effectiveRange with the same top. fn receives the start of the top-level bucket
+// that holds the cell.
 func (r *reader) cover(top Granularity, lo, hi int64, all bool, fn scanFn) {
-	r.coverLevel(top, top, lo, hi, all, fn)
-}
-
-func (r *reader) coverLevel(top, g Granularity, lo, hi int64, all bool, fn scanFn) {
-	if lo >= hi {
-		return
-	}
 	emit := func(start int64, d *dimInfo, c *Counters) { fn(top.Floor(start), d, c) }
-	if g == G5m {
-		r.scanAligned(G5m, lo, hi, all, emit)
-		return
+	for _, seg := range r.segments(top, lo, hi) {
+		r.scanAligned(seg.g, seg.lo, seg.hi, all, emit)
 	}
-	cLo, cHi := ceilTo(g, lo), g.Floor(hi)
-	if cLo >= cHi || !r.usable(g, cLo) {
-		r.coverLevel(top, g-1, lo, hi, all, fn)
-		return
-	}
-	r.coverLevel(top, g-1, lo, cLo, all, fn)
-	r.scanAligned(g, cLo, cHi, all, emit)
-	r.coverLevel(top, g-1, cHi, hi, all, fn)
 }
 
 // ceilTo rounds ts up to a level-g bucket boundary.
@@ -481,7 +527,7 @@ func (s *Service) summary(q Query) (*SummaryResponse, error) {
 	err := s.withReader(q, func(r *reader) error {
 		g := r.granularity(q.Granularity, q.From, q.To)
 		var total acc
-		lo, hi := r.effectiveRange(q.From, q.To)
+		lo, hi := r.effectiveRange(G1d, q.From, q.To)
 		r.cover(G1d, lo, hi, true, func(_ int64, d *dimInfo, c *Counters) {
 			if d.matched {
 				total.add(r.pricer, d, c)
@@ -588,7 +634,7 @@ func (s *Service) timeseries(q Query) (*TimeseriesResponse, error) {
 		series := make(map[string][]float64)
 		var lastID string
 		var last []float64
-		lo, hi := r.effectiveRange(q.From, q.To)
+		lo, hi := r.effectiveRange(g, q.From, q.To)
 		r.cover(g, lo, hi, false, func(start int64, d *dimInfo, c *Counters) {
 			id := "total"
 			if idx >= 0 {
@@ -667,7 +713,7 @@ func (s *Service) leaderboard(q Query) (*LeaderboardResponse, error) {
 		g := r.granularity(q.Granularity, q.From, q.To)
 		groups := make(map[string]*acc)
 		var total acc
-		lo, hi := r.effectiveRange(q.From, q.To)
+		lo, hi := r.effectiveRange(G1d, q.From, q.To)
 		r.cover(G1d, lo, hi, false, func(_ int64, d *dimInfo, c *Counters) {
 			a := groups[d.parts[idx]]
 			if a == nil {
@@ -681,7 +727,7 @@ func (s *Service) leaderboard(q Query) (*LeaderboardResponse, error) {
 		// tokensBy sums total tokens (and cost) per listed group over another window.
 		tokensBy := func(from, to time.Time) map[string]*PreviousTotals {
 			res := make(map[string]*PreviousTotals)
-			wLo, wHi := r.effectiveRange(from, to)
+			wLo, wHi := r.effectiveRange(G1d, from, to)
 			r.cover(G1d, wLo, wHi, false, func(_ int64, d *dimInfo, c *Counters) {
 				id := d.parts[idx]
 				if _, ok := groups[id]; !ok {

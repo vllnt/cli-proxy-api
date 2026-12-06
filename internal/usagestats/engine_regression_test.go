@@ -2,6 +2,7 @@ package usagestats
 
 import (
 	"context"
+	"math/rand"
 	"testing"
 	"time"
 
@@ -90,5 +91,82 @@ func TestSharesUseUnroundedSums(t *testing.T) {
 		if row.ShareCost != 0.5 || row.ShareWeighted != 0.5 || row.ShareTokens != 0.5 {
 			t.Fatalf("%s shares = cost %v weighted %v tokens %v, want 0.5 each", row.Label, row.ShareCost, row.ShareWeighted, row.ShareTokens)
 		}
+	}
+}
+
+// Expired 5m buckets at the to edge must widen the range, never be read as if complete.
+func TestEffectiveRangeNeverOverclaimsExpiredFineBuckets(t *testing.T) {
+	clock := newFakeClock("2026-12-01T20:02:00Z")
+	s := newTestService(t, clock, func(u *config.UsageStatsConfig) { u.Retention.FiveMinute = "2h" })
+	for _, at := range []string{"2026-12-01T17:30:00Z", "2026-12-01T18:01:00Z", "2026-12-01T18:07:00Z"} {
+		ingest(s, record(credTeamA, "model-a", "", mustTime(t, at), 100, 0))
+	}
+	mustFlush(t, s)
+	const params = "from=2026-12-01T17:00:00Z&to=2026-12-01T18:10:00Z"
+	want := Effective{From: "2026-12-01T17:00:00Z", To: "2026-12-01T19:00:00Z"}
+	if out := summary(t, s, params); out.Totals.TotalTokens != 300 || out.Effective != want {
+		t.Fatalf("summary = %d tokens over %+v, want 300 over %+v", out.Totals.TotalTokens, out.Effective, want)
+	}
+	ts := timeseries(t, s, params)
+	var sum float64
+	for _, series := range ts.Series {
+		for _, v := range series.Values {
+			sum += v
+		}
+	}
+	if sum != 300 || ts.Effective != want {
+		t.Fatalf("timeseries = %v over %+v, want 300 over %+v", sum, ts.Effective, want)
+	}
+	board := leaderboard(t, s, params)
+	if len(board.Rows) != 1 || board.Rows[0].TotalTokens != 300 || board.Effective != want {
+		t.Fatalf("leaderboard = %+v over %+v", board.Rows, board.Effective)
+	}
+}
+
+// With retention removing fine buckets, cover over the effective range must equal the raw events in
+// that range, whatever the edges and the top level.
+func TestEffectiveRangeMatchesRawEventsUnderRetention(t *testing.T) {
+	clock := newFakeClock("2026-12-05T12:02:00Z")
+	s := newTestService(t, clock, func(u *config.UsageStatsConfig) {
+		u.Retention = config.UsageStatsRetention{FiveMinute: "6h", Hourly: "48h", Daily: "0"}
+	})
+	rng := rand.New(rand.NewSource(11))
+	start := mustTime(t, "2026-12-01T00:00:00Z")
+	span := clock.Now().Sub(start)
+	type raw struct {
+		at     int64
+		tokens int64
+	}
+	var events []raw
+	for i := 0; i < 2000; i++ {
+		at := start.Add(time.Duration(rng.Int63n(int64(span))))
+		tokens := int64(1 + rng.Intn(100))
+		ingest(s, record(credTeamA, "model-a", "", at, tokens, 0))
+		events = append(events, raw{at: at.Unix(), tokens: tokens})
+	}
+	mustFlush(t, s)
+	err := s.withReader(Query{}, func(r *reader) error {
+		for i := 0; i < 300; i++ {
+			from := start.Add(time.Duration(rng.Int63n(int64(span))))
+			to := from.Add(time.Duration(1 + rng.Int63n(int64(30*time.Hour))))
+			for top := G5m; top < numGranularities; top++ {
+				lo, hi := r.effectiveRange(top, from, to)
+				var want, got int64
+				for _, ev := range events {
+					if ev.at >= lo && ev.at < hi {
+						want += ev.tokens
+					}
+				}
+				r.cover(top, lo, hi, false, func(_ int64, _ *dimInfo, c *Counters) { got += c.TotalTokens })
+				if got != want {
+					t.Fatalf("%s [%s, %s) effective [%s, %s): got %d tokens, raw events hold %d",
+						top, from, to, time.Unix(lo, 0).UTC(), time.Unix(hi, 0).UTC(), got, want)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
