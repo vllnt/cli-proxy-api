@@ -37,8 +37,10 @@ API read ──> open read-only (250ms) ──> scan time range + merge this pro
   dropped (and the drop count is logged) instead of blocking. The hard cap also counts the cells a
   running flush holds, so repeated failed flushes never grow memory past it.
 - **Shutdown.** On graceful shutdown the usage manager delivers its queue first, then pending counters
-  are flushed. Setting `enabled: false` stops new ingestion at once, but usage already accepted is
-  still written to the previous store (on the next tick or at shutdown).
+  are flushed. Shutdown waits for a flush already running; if writing fails it retries up to 50 times
+  (about 5 seconds) and then logs how many counter cells were lost. Setting `enabled: false` stops new
+  ingestion at once, but usage already accepted is still written to the previous store (on the next
+  tick or at shutdown).
 - **Retention.** Each level is pruned at most once an hour (defaults: 5m 7d, 1h 90d, 1d 400d).
 
 Cost is **not** stored. It is computed at query time from the price table, so price changes apply to
@@ -93,9 +95,10 @@ Common parameters:
 
 Edges are exact at 5-minute precision: the range is read as `[floor_5m(from), ceil_5m(to))`, and a
 coarse bucket is only used where it lies wholly inside that range (partial hours and days are read from
-finer levels). Where the 5m buckets at an edge have expired, that edge is rounded out to the hour (or
-the day if hours have expired too). Every response carries `effective: {from, to}`, the range its
-numbers actually cover. KPI windows and the leaderboard's previous window use the same rule.
+finer levels). Expired buckets are never read as if complete: where an edge would need 5m buckets that
+retention already removed, that edge is rounded out to the hour (or the day if hours have expired too),
+on either side. Every response carries `effective: {from, to}`, the range its numbers actually
+cover. KPI windows and the leaderboard's previous window use the same rule.
 
 ### `GET /summary`
 
@@ -149,6 +152,8 @@ cli-proxy-api --config config.yaml \
 
 - `key_id` is used as is (a `key-xxxxxxxx` id, `no-key`, or for example `unknown-xxxxxx` for keys no
   longer configured). It must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; other lines are invalid.
+- Token counts must be JSON integers that fit in int64; a fraction, exponent or overflow makes the line
+  invalid.
 - Each line goes through the same normalization as live usage (token breakdown rebuilt from the raw
   fields for the provider and executor type, same fallbacks).
 - **Replace semantics.** Let T be `until` (RFC3339, aligned to 5 minutes with no fractional seconds,
