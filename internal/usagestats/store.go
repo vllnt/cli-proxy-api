@@ -183,6 +183,9 @@ type writeOpts struct {
 	pruneBefore [numGranularities]int64
 	// skipBefore[g] does not write level g parents of cells that start before it (already expired).
 	skipBefore [numGranularities]int64
+	// openTimeout, when > 0, replaces the store's write open timeout (the shutdown drain passes the
+	// rest of its budget).
+	openTimeout time.Duration
 }
 
 // writeResult reports what a write saw.
@@ -191,15 +194,19 @@ type writeResult struct {
 	dropped     int
 }
 
-func (s *Store) open(readOnly bool) (*bbolt.DB, error) {
+// open opens the file; timeout > 0 replaces the default open timeout.
+func (s *Store) open(readOnly bool, timeout time.Duration) (*bbolt.DB, error) {
 	if !readOnly {
 		if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
 			return nil, fmt.Errorf("usage-stats: create directory: %w", err)
 		}
 	}
-	timeout := s.writeTimeout
-	if readOnly {
+	switch {
+	case timeout > 0:
+	case readOnly:
 		timeout = s.readTimeout
+	default:
+		timeout = s.writeTimeout
 	}
 	db, err := bbolt.Open(s.path, 0o600, &bbolt.Options{Timeout: timeout, ReadOnly: readOnly})
 	if err != nil {
@@ -214,7 +221,7 @@ func (s *Store) open(readOnly bool) (*bbolt.DB, error) {
 // write adds cells (and their 1h and 1d parents) to the stored counters and applies opts, all in one
 // transaction.
 func (s *Store) write(cells map[cell]Counters, opts writeOpts) (res writeResult, err error) {
-	db, err := s.open(false)
+	db, err := s.open(false, opts.openTimeout)
 	if err != nil {
 		return res, err
 	}
@@ -359,7 +366,7 @@ func metaTime(meta *bbolt.Bucket, key []byte) time.Time {
 // 5m bucket in [floor_day(until), until) from its 1h and 1d parents and deletes it, deletes every
 // bucket of every level that starts in [from, floor_day(until)), and stores import_until = until.
 func (s *Store) resetForImport(from, until int64) (err error) {
-	db, err := s.open(false)
+	db, err := s.open(false, 0)
 	if err != nil {
 		return err
 	}
@@ -422,7 +429,7 @@ func (s *Store) read(fn func(tx *bbolt.Tx) error) (err error) {
 	if _, errStat := os.Stat(s.path); errors.Is(errStat, os.ErrNotExist) {
 		return fn(nil)
 	}
-	db, err := s.open(true)
+	db, err := s.open(true, 0)
 	if err != nil {
 		return err
 	}

@@ -20,9 +20,9 @@ const (
 	softPendingCells = 50_000
 	hardPendingCells = 200_000
 	pruneEvery       = time.Hour
-	// shutdownFlushAttempts bounds the final flush (about 5s with the default 100ms wait).
-	shutdownFlushAttempts = 50
-	warnEvery             = time.Minute
+	// shutdownDrainBudget bounds the whole final flush, store open waits included.
+	shutdownDrainBudget = 5 * time.Second
+	warnEvery           = time.Minute
 )
 
 // settings is an immutable snapshot of the config the service runs with.
@@ -85,8 +85,10 @@ type Service struct {
 	testHookAfterSwap func()
 	// testHookApplied runs at the end of Apply, after the new config is published (tests only).
 	testHookApplied func()
-	// shutdownRetryWait waits between final flush attempts (replaced in tests).
-	shutdownRetryWait func(ctx context.Context)
+	// shutdownBudget bounds the final flush; shutdownRetryWait waits between its attempts until the
+	// deadline (both replaced in tests).
+	shutdownBudget    time.Duration
+	shutdownRetryWait func(ctx context.Context, deadline time.Time)
 }
 
 // Option configures a Service.
@@ -109,18 +111,14 @@ func WithBudgetLookup(fn func(label string) *BudgetInfo) Option {
 // New returns a disabled service; Apply enables it.
 func New(opts ...Option) *Service {
 	s := &Service{
-		now:       time.Now,
-		pending:   make(map[cell]Counters),
-		kick:      make(chan struct{}, 1),
-		softCap:   softPendingCells,
-		hardCap:   hardPendingCells,
-		budgetFor: defaultBudgetLookup,
-		shutdownRetryWait: func(ctx context.Context) {
-			select {
-			case <-ctx.Done():
-			case <-time.After(100 * time.Millisecond):
-			}
-		},
+		now:               time.Now,
+		pending:           make(map[cell]Counters),
+		kick:              make(chan struct{}, 1),
+		softCap:           softPendingCells,
+		hardCap:           hardPendingCells,
+		budgetFor:         defaultBudgetLookup,
+		shutdownBudget:    shutdownDrainBudget,
+		shutdownRetryWait: waitForRetry,
 	}
 	s.cache = newResponseCache(func() time.Time { return s.now() })
 	s.cfg.Store(&settings{})
@@ -306,7 +304,10 @@ func (s *Service) Running() bool {
 }
 
 // Flush adds pending counters to the store. On failure they stay pending for the next attempt.
-func (s *Service) Flush() (err error) {
+func (s *Service) Flush() error { return s.flush(0) }
+
+// flush writes pending cells; openTimeout > 0 bounds the store open wait.
+func (s *Service) flush(openTimeout time.Duration) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = errors.New("usage-stats: flush panicked")
@@ -342,7 +343,7 @@ func (s *Service) Flush() (err error) {
 	}
 
 	now := s.now()
-	opts := writeOpts{dropBeforeImportUntil: true}
+	opts := writeOpts{dropBeforeImportUntil: true, openTimeout: openTimeout}
 	prune := !draining && (s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= pruneEvery)
 	for g := G5m; g < numGranularities; g++ {
 		if r := set.retention[g]; r > 0 {
@@ -392,8 +393,9 @@ func (s *Service) restore(cells map[cell]Counters) {
 }
 
 // FlushOnShutdown flushes pending counters. Call it after the usage manager has delivered its queued
-// records. It waits for a running flush and retries cells a failed flush put back, up to
-// shutdownFlushAttempts times or until ctx ends, then logs how many cells were lost.
+// records. It waits for a running flush and retries cells a failed flush put back, all within one
+// deadline: shutdownDrainBudget, or ctx's deadline when that is earlier. Each store open waits at most
+// the time left. When the deadline passes it logs how many cells were lost.
 func (s *Service) FlushOnShutdown(ctx context.Context) {
 	s.runMu.Lock()
 	if s.stopRun != nil {
@@ -401,17 +403,32 @@ func (s *Service) FlushOnShutdown(ctx context.Context) {
 		s.stopRun = nil
 	}
 	s.runMu.Unlock()
+	deadline := time.Now().Add(s.shutdownBudget)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
 	var err error
-	for attempt := 1; ; attempt++ {
-		if err = s.Flush(); err == nil {
+	for {
+		// The first attempt runs even past the deadline; a free file opens at once.
+		if err = s.flush(max(time.Until(deadline), time.Millisecond)); err == nil {
 			return
 		}
-		if attempt >= shutdownFlushAttempts || ctx.Err() != nil {
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
 			break
 		}
-		s.shutdownRetryWait(ctx)
+		s.shutdownRetryWait(ctx, deadline)
 	}
 	log.WithError(err).WithField("lost_cells", s.pendingCount()).Warn("usage-stats: final flush failed; the last usage counters are lost")
+}
+
+// waitForRetry waits 100ms between final flush attempts, or less when ctx ends or the deadline comes.
+func waitForRetry(ctx context.Context, deadline time.Time) {
+	timer := time.NewTimer(min(100*time.Millisecond, time.Until(deadline)))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }
 
 // pendingCount returns the number of pending cells.

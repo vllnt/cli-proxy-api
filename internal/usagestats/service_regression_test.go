@@ -109,12 +109,15 @@ func TestShutdownWaitsForAFlushInFlight(t *testing.T) {
 	var hookOnce, releaseOnce sync.Once
 	s.testHookAfterSwap = func() { hookOnce.Do(func() { close(swapped); <-release }) }
 	inflight := make(chan error, 1)
-	go func() { inflight <- s.Flush() }()
+	go func() {
+		err := s.Flush()
+		closeHolder() // the store frees up once the in-flight flush has failed
+		inflight <- err
+	}()
 	<-swapped
 	s.runMu.Lock()
 	s.stopRun = func() { releaseOnce.Do(func() { close(release) }) } // shutdown has passed its entry checks
 	s.runMu.Unlock()
-	s.shutdownRetryWait = func(context.Context) { closeHolder() } // the store frees up after a failed attempt
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -129,36 +132,44 @@ func TestShutdownWaitsForAFlushInFlight(t *testing.T) {
 	}
 }
 
-func TestShutdownFlushGivesUpAfterBoundedAttempts(t *testing.T) {
-	clock := newFakeClock("2026-12-01T12:00:00Z")
-	s := newTestService(t, clock, nil)
-	store := s.cfg.Load().store
-	store.writeTimeout = time.Millisecond
-	mustFlush(t, s)
-	holder, err := bbolt.Open(store.path, 0o600, &bbolt.Options{Timeout: time.Second})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if errClose := holder.Close(); errClose != nil {
-			t.Error(errClose)
-		}
-	}()
-	ingest(s, record(credTeamA, "model-a", "", clock.Now(), 10, 0))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	waits := 0
-	s.shutdownRetryWait = func(context.Context) {
-		if waits++; waits > 2*shutdownFlushAttempts {
-			cancel() // stops an unbounded loop
-		}
-	}
-	s.FlushOnShutdown(ctx)
-	if waits != shutdownFlushAttempts-1 {
-		t.Fatalf("waits = %d, want %d (attempts are bounded)", waits, shutdownFlushAttempts-1)
-	}
-	if n := s.pendingCount(); n != 1 {
-		t.Fatalf("pending = %d, want the cell kept for the drop count", n)
+// The whole shutdown drain has one deadline, store open waits included: the drain budget, or the
+// caller's deadline when that is earlier. The store's own open timeout (1s) must not apply per attempt.
+func TestShutdownDrainHasOneDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		budget, ctx time.Duration
+	}{
+		{name: "drain budget", budget: 150 * time.Millisecond, ctx: 3 * time.Second},
+		{name: "earlier caller deadline", budget: shutdownDrainBudget, ctx: 150 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newFakeClock("2026-12-01T12:00:00Z")
+			s := newTestService(t, clock, nil)
+			store := s.cfg.Load().store
+			mustFlush(t, s)
+			holder, err := bbolt.Open(store.path, 0o600, &bbolt.Options{Timeout: time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if errClose := holder.Close(); errClose != nil {
+					t.Error(errClose)
+				}
+			}()
+			ingest(s, record(credTeamA, "model-a", "", clock.Now(), 10, 0))
+			s.shutdownBudget = tc.budget
+			s.shutdownRetryWait = func(context.Context, time.Time) {}
+			ctx, cancel := context.WithTimeout(context.Background(), tc.ctx)
+			defer cancel()
+			began := time.Now()
+			s.FlushOnShutdown(ctx)
+			if elapsed := time.Since(began); elapsed >= 600*time.Millisecond {
+				t.Fatalf("shutdown took %s; its deadline was about 150ms", elapsed)
+			}
+			if n := s.pendingCount(); n != 1 {
+				t.Fatalf("pending = %d, want the cell kept for the drop count", n)
+			}
+		})
 	}
 }
 
