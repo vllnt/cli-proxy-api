@@ -20,7 +20,9 @@ const (
 	softPendingCells = 50_000
 	hardPendingCells = 200_000
 	pruneEvery       = time.Hour
-	warnEvery        = time.Minute
+	// shutdownFlushAttempts bounds the final flush (about 5s with the default 100ms wait).
+	shutdownFlushAttempts = 50
+	warnEvery             = time.Minute
 )
 
 // settings is an immutable snapshot of the config the service runs with.
@@ -35,6 +37,10 @@ type settings struct {
 	labelByID  map[string]string
 	idByLabel  map[string]string
 	generation uint64
+	// drain is the config that accepted usage is flushed to: this one when enabled, else the last
+	// enabled one. It lives in the same snapshot as enabled, so a flush never pairs a config with
+	// another one's store.
+	drain *settings
 }
 
 // Service ingests usage records, flushes them to the store and answers queries.
@@ -43,9 +49,8 @@ type Service struct {
 
 	cfg        atomic.Pointer[settings]
 	generation atomic.Uint64
-	// lastEnabled is the last enabled config. Usage accepted while it was active is still flushed to its
-	// store after usage stats are disabled.
-	lastEnabled atomic.Pointer[settings]
+	// applyMu serializes Apply, which derives the next snapshot from the current one.
+	applyMu sync.Mutex
 
 	mu      sync.Mutex
 	pending map[cell]Counters
@@ -78,6 +83,10 @@ type Service struct {
 
 	// testHookAfterSwap runs in Flush after pending was taken and before the write (tests only).
 	testHookAfterSwap func()
+	// testHookApplied runs at the end of Apply, after the new config is published (tests only).
+	testHookApplied func()
+	// shutdownRetryWait waits between final flush attempts (replaced in tests).
+	shutdownRetryWait func(ctx context.Context)
 }
 
 // Option configures a Service.
@@ -106,6 +115,12 @@ func New(opts ...Option) *Service {
 		softCap:   softPendingCells,
 		hardCap:   hardPendingCells,
 		budgetFor: defaultBudgetLookup,
+		shutdownRetryWait: func(ctx context.Context) {
+			select {
+			case <-ctx.Done():
+			case <-time.After(100 * time.Millisecond):
+			}
+		},
 	}
 	s.cache = newResponseCache(func() time.Time { return s.now() })
 	s.cfg.Store(&settings{})
@@ -134,43 +149,50 @@ func SetDefault(s *Service) *Service {
 // Apply installs the usage-stats config. A nil config, Home mode or enabled: false disables the
 // service; records are then ignored and the API answers 503.
 func (s *Service) Apply(cfg *config.Config) {
-	next := &settings{generation: s.generation.Add(1)}
-	if cfg != nil && !cfg.Home.Enabled && cfg.UsageStats.IsEnabled() {
-		u := cfg.UsageStats
-		path, err := ResolvePath(cfg)
-		if err != nil {
-			log.WithError(err).Warn("usage-stats disabled: cannot resolve its file path")
-			s.cfg.Store(next)
-			s.cache.clear()
-			return
-		}
-		next.enabled = true
-		next.store = NewStore(path)
-		if prev := s.cfg.Load(); prev != nil && prev.store != nil && prev.store.path == next.store.path {
-			next.store = prev.store
-		}
-		next.flushInterval = u.EffectiveFlushInterval()
-		next.retention[G5m], next.retention[G1h], next.retention[G1d] = u.EffectiveRetention()
-		next.weights = compileWeights(u.Weights)
-		next.prices = compilePrices(u.Prices)
-		next.labelByID = make(map[string]string, len(cfg.APIKeyLabels))
-		next.idByLabel = make(map[string]string, len(cfg.APIKeyLabels))
-		for label, key := range cfg.APIKeyLabels {
-			key = strings.TrimSpace(key)
-			label = strings.TrimSpace(label)
-			if key == "" || label == "" {
-				continue
-			}
-			id := HashedKeyID(key)
-			next.labelByID[id] = label
-			next.idByLabel[label] = id
-		}
-	}
-	s.cfg.Store(next)
-	if next.enabled {
-		s.lastEnabled.Store(next)
-	}
+	s.applyMu.Lock()
+	s.cfg.Store(s.nextSettings(cfg, s.cfg.Load()))
+	s.applyMu.Unlock()
 	s.cache.clear()
+	if s.testHookApplied != nil {
+		s.testHookApplied()
+	}
+}
+
+// nextSettings builds the snapshot that follows prev for cfg.
+func (s *Service) nextSettings(cfg *config.Config, prev *settings) *settings {
+	next := &settings{generation: s.generation.Add(1), drain: prev.drain}
+	if cfg == nil || cfg.Home.Enabled || !cfg.UsageStats.IsEnabled() {
+		return next
+	}
+	u := cfg.UsageStats
+	path, err := ResolvePath(cfg)
+	if err != nil {
+		log.WithError(err).Warn("usage-stats disabled: cannot resolve its file path")
+		return next
+	}
+	next.enabled = true
+	next.drain = next
+	next.store = NewStore(path)
+	if prev.store != nil && prev.store.path == next.store.path {
+		next.store = prev.store
+	}
+	next.flushInterval = u.EffectiveFlushInterval()
+	next.retention[G5m], next.retention[G1h], next.retention[G1d] = u.EffectiveRetention()
+	next.weights = compileWeights(u.Weights)
+	next.prices = compilePrices(u.Prices)
+	next.labelByID = make(map[string]string, len(cfg.APIKeyLabels))
+	next.idByLabel = make(map[string]string, len(cfg.APIKeyLabels))
+	for label, key := range cfg.APIKeyLabels {
+		key = strings.TrimSpace(key)
+		label = strings.TrimSpace(label)
+		if key == "" || label == "" {
+			continue
+		}
+		id := HashedKeyID(key)
+		next.labelByID[id] = label
+		next.idByLabel[label] = id
+	}
+	return next
 }
 
 // ResolvePath returns the absolute usage-stats file path for cfg ("~" expands to the home directory).
@@ -269,8 +291,12 @@ func (s *Service) run(ctx context.Context) {
 	}
 }
 
-// HasPending reports whether accepted usage is waiting to be flushed.
-func (s *Service) HasPending() bool { return s.pendingCount() > 0 }
+// HasPending reports whether accepted usage is waiting to be flushed or is being flushed.
+func (s *Service) HasPending() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.pending)+s.inflight > 0
+}
 
 // Running reports whether the flusher started by Start is running (FlushOnShutdown stops it).
 func (s *Service) Running() bool {
@@ -287,13 +313,10 @@ func (s *Service) Flush() (err error) {
 		}
 	}()
 	set := s.cfg.Load()
-	if !set.enabled {
-		// Disabled: drain what was accepted while enabled into that config's store, prune nothing.
-		if set = s.lastEnabled.Load(); set == nil || s.pendingCount() == 0 {
-			return nil
-		}
-	}
-	if set.store == nil {
+	// Disabled: drain what was accepted while enabled into that config's store, and prune nothing.
+	// It still waits for a running flush, whose cells come back to pending if it fails.
+	draining := !set.enabled
+	if set = set.drain; set == nil || set.store == nil {
 		return nil
 	}
 	s.flushMu.Lock()
@@ -320,7 +343,7 @@ func (s *Service) Flush() (err error) {
 
 	now := s.now()
 	opts := writeOpts{dropBeforeImportUntil: true}
-	prune := set.enabled && (s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= pruneEvery)
+	prune := !draining && (s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= pruneEvery)
 	for g := G5m; g < numGranularities; g++ {
 		if r := set.retention[g]; r > 0 {
 			cutoff := now.Add(-r).Unix()
@@ -368,32 +391,27 @@ func (s *Service) restore(cells map[cell]Counters) {
 	s.inflight = 0
 }
 
-// FlushOnShutdown flushes pending counters, retrying until ctx ends. Call it after the usage manager
-// has delivered its queued records.
+// FlushOnShutdown flushes pending counters. Call it after the usage manager has delivered its queued
+// records. It waits for a running flush and retries cells a failed flush put back, up to
+// shutdownFlushAttempts times or until ctx ends, then logs how many cells were lost.
 func (s *Service) FlushOnShutdown(ctx context.Context) {
-	if !s.Enabled() && s.pendingCount() == 0 {
-		return
-	}
 	s.runMu.Lock()
 	if s.stopRun != nil {
 		s.stopRun()
 		s.stopRun = nil
 	}
 	s.runMu.Unlock()
-	for {
-		err := s.Flush()
-		if err == nil {
+	var err error
+	for attempt := 1; ; attempt++ {
+		if err = s.Flush(); err == nil {
 			return
 		}
-		if ctx.Err() != nil {
-			log.WithError(err).Warn("usage-stats: final flush failed; the last usage counters are lost")
-			return
+		if attempt >= shutdownFlushAttempts || ctx.Err() != nil {
+			break
 		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(100 * time.Millisecond):
-		}
+		s.shutdownRetryWait(ctx)
 	}
+	log.WithError(err).WithField("lost_cells", s.pendingCount()).Warn("usage-stats: final flush failed; the last usage counters are lost")
 }
 
 // pendingCount returns the number of pending cells.
