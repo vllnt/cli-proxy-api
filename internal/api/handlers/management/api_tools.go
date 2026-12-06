@@ -141,6 +141,85 @@ func (h *Handler) APICall(c *gin.Context) {
 		reqHeaders = map[string]string{}
 	}
 
+	// A client may ask for a fresh answer with Cache-Control: no-cache. The header is
+	// meant for this cache and is never forwarded upstream.
+	forceFresh := false
+	for key, value := range reqHeaders {
+		if strings.EqualFold(key, "cache-control") {
+			forceFresh = strings.Contains(strings.ToLower(value), "no-cache")
+			delete(reqHeaders, key)
+		}
+	}
+
+	cache := h.apiCallCacheInstance()
+	cacheKey, cacheable := cache.key(method, parsedURL, authIndex, requestProxyURL, body.Data)
+	if !cacheable {
+		resp, status, msg := h.executeAPICall(c.Request.Context(), apiCallExec{
+			method: method, url: urlStr, proxyURL: requestProxyURL, authIndex: authIndex,
+			auth: auth, headers: reqHeaders, data: body.Data,
+		})
+		if resp == nil {
+			c.JSON(status, gin.H{"error": msg})
+			return
+		}
+		c.JSON(http.StatusOK, resp)
+		return
+	}
+
+	if cached, ok := cache.lookup(cacheKey, forceFresh); ok {
+		c.JSON(http.StatusOK, cached)
+		return
+	}
+	// Concurrent identical calls share one upstream request. It runs detached from the
+	// first caller so that a closed tab does not fail the others.
+	type flightResult struct {
+		resp   apiCallResponse
+		status int
+		msg    string
+		ok     bool
+	}
+	shared, _, _ := cache.flight.Do(cacheKey, func() (any, error) {
+		if again, ok := cache.lookup(cacheKey, forceFresh); ok {
+			return flightResult{resp: again, ok: true}, nil
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), defaultAPICallTimeout)
+		defer cancel()
+		resp, status, msg := h.executeAPICall(ctx, apiCallExec{
+			method: method, url: urlStr, proxyURL: requestProxyURL, authIndex: authIndex,
+			auth: auth, headers: reqHeaders, data: body.Data,
+		})
+		out, ok := cache.store(cacheKey, resp)
+		if !ok {
+			return flightResult{status: status, msg: msg}, nil
+		}
+		return flightResult{resp: out, ok: true}, nil
+	})
+	result, _ := shared.(flightResult)
+	if !result.ok {
+		c.JSON(result.status, gin.H{"error": result.msg})
+		return
+	}
+	c.JSON(http.StatusOK, result.resp)
+}
+
+type apiCallExec struct {
+	method, url, proxyURL, authIndex string
+	auth                             *coreauth.Auth
+	headers                          map[string]string
+	data                             string
+}
+
+// executeAPICall resolves the credential token, performs the upstream request and
+// returns its response. On failure it returns a nil response with the HTTP status
+// and message to report to the management caller.
+func (h *Handler) executeAPICall(ctx context.Context, in apiCallExec) (*apiCallResponse, int, string) {
+	method, urlStr, requestProxyURL, authIndex, auth := in.method, in.url, in.proxyURL, in.authIndex, in.auth
+	reqHeaders := make(map[string]string, len(in.headers))
+	for k, v := range in.headers {
+		reqHeaders[k] = v
+	}
+	bodyData := in.data
+
 	var hostOverride string
 	var token string
 	var tokenResolved bool
@@ -148,7 +227,7 @@ func (h *Handler) APICall(c *gin.Context) {
 
 	resolveToken := func() error {
 		if !tokenResolved {
-			token, tokenErr = h.resolveTokenForAuth(c.Request.Context(), auth, requestProxyURL)
+			token, tokenErr = h.resolveTokenForAuth(ctx, auth, requestProxyURL)
 			tokenResolved = true
 		}
 		if token == "" {
@@ -168,35 +247,32 @@ func (h *Handler) APICall(c *gin.Context) {
 			continue
 		}
 		if errToken := resolveToken(); errToken != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": errToken.Error()})
-			return
+			return nil, http.StatusBadRequest, errToken.Error()
 		}
 		reqHeaders[key] = strings.ReplaceAll(value, "$TOKEN$", token)
 	}
 
-	if strings.Contains(body.Data, "$TOKEN$") {
+	if strings.Contains(bodyData, "$TOKEN$") {
 		if errToken := resolveToken(); errToken != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": errToken.Error()})
-			return
+			return nil, http.StatusBadRequest, errToken.Error()
 		}
 		replacement := token
-		if json.Valid([]byte(body.Data)) && strings.ContainsAny(token, "\"\\\r\n\t") {
+		if json.Valid([]byte(bodyData)) && strings.ContainsAny(token, "\"\\\r\n\t") {
 			if b, errMarshal := json.Marshal(token); errMarshal == nil && len(b) >= 2 {
 				replacement = string(b[1 : len(b)-1])
 			}
 		}
-		body.Data = strings.ReplaceAll(body.Data, "$TOKEN$", replacement)
+		bodyData = strings.ReplaceAll(bodyData, "$TOKEN$", replacement)
 	}
 
 	var requestBody io.Reader
-	if body.Data != "" {
-		requestBody = strings.NewReader(body.Data)
+	if bodyData != "" {
+		requestBody = strings.NewReader(bodyData)
 	}
 
-	req, errNewRequest := http.NewRequestWithContext(c.Request.Context(), method, urlStr, requestBody)
+	req, errNewRequest := http.NewRequestWithContext(ctx, method, urlStr, requestBody)
 	if errNewRequest != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to build request"})
-		return
+		return nil, http.StatusBadRequest, "failed to build request"
 	}
 
 	for key, value := range reqHeaders {
@@ -218,8 +294,7 @@ func (h *Handler) APICall(c *gin.Context) {
 	resp, errDo := httpClient.Do(req)
 	if errDo != nil {
 		log.WithError(errDo).Debug("management APICall request failed")
-		c.JSON(http.StatusBadGateway, gin.H{"error": "request failed"})
-		return
+		return nil, http.StatusBadGateway, "request failed"
 	}
 	defer func() {
 		if errClose := resp.Body.Close(); errClose != nil {
@@ -229,15 +304,14 @@ func (h *Handler) APICall(c *gin.Context) {
 
 	respBody, errReadAll := io.ReadAll(resp.Body)
 	if errReadAll != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read response"})
-		return
+		return nil, http.StatusBadGateway, "failed to read response"
 	}
 
-	c.JSON(http.StatusOK, apiCallResponse{
+	return &apiCallResponse{
 		StatusCode: resp.StatusCode,
 		Header:     resp.Header,
 		Body:       string(respBody),
-	})
+	}, http.StatusOK, ""
 }
 
 func firstNonEmptyString(values ...*string) string {
