@@ -175,3 +175,23 @@ func TestValidKeyID(t *testing.T) {
 		}
 	}
 }
+
+func TestRunImportUsesConfiguredStore(t *testing.T) {
+	cfg := &config.Config{AuthDir: t.TempDir()}
+	until := time.Unix(G5m.Floor(time.Now().Add(-10*time.Minute).Unix()), 0).UTC()
+	path := writeLines(t, importLineJSON(formatTime(until.Add(-time.Hour)), "team-a", "model-a", 10, 5))
+	sum, err := RunImport(cfg, path, until)
+	if err != nil {
+		t.Fatalf("RunImport() error = %v", err)
+	}
+	if sum.Read != 1 || sum.Imported != 1 {
+		t.Fatalf("summary = %+v", sum)
+	}
+	storeFile, err := ResolvePath(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := levelTotals(t, NewStore(storeFile))[G1d]; got.Requests != 1 || got.TotalTokens != 15 {
+		t.Fatalf("stored = %+v", got)
+	}
+}

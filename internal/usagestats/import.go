@@ -211,11 +211,11 @@ func RunImport(cfg *config.Config, path string, until time.Time) (ImportSummary,
 		return ImportSummary{}, err
 	}
 	u := cfg.UsageStats
-	path, err := ResolvePath(cfg)
+	storeFile, err := ResolvePath(cfg)
 	if err != nil {
 		return ImportSummary{}, err
 	}
-	store := NewStore(path)
+	store := NewStore(storeFile)
 	var retention [numGranularities]time.Duration
 	retention[G5m], retention[G1h], retention[G1d] = u.EffectiveRetention()
 	return Import(store, path, until, time.Now().UTC(), retention)
