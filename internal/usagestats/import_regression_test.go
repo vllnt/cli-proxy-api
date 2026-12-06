@@ -67,3 +67,16 @@ func TestPackageUsesRequiredJSONAndBase64Libraries(t *testing.T) {
 		}
 	}
 }
+
+func TestImportRejectsFractionalAndOverflowingTokenCounts(t *testing.T) {
+	for _, n := range []string{"1.0000000000000001", "9007199254740992.1", "1.5", "1e3", "9223372036854775808"} {
+		line := `{"ts":"2026-12-01T10:00:00Z","key_id":"team-a","input_tokens":` + n + `}`
+		if _, ok := eventFromLine([]byte(line)); ok {
+			t.Errorf("input_tokens %s must make the line invalid", n)
+		}
+	}
+	ev, ok := eventFromLine([]byte(`{"ts":"2026-12-01T10:00:00Z","key_id":"team-a","input_tokens":9007199254740993}`))
+	if !ok || ev.Detail.InputTokens != 9007199254740993 {
+		t.Fatalf("a large exact integer must be kept: %+v ok=%v", ev.Detail, ok)
+	}
+}

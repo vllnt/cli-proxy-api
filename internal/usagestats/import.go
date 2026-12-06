@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,13 +64,17 @@ func (l *rawLine) str(name string) string {
 	return ""
 }
 
+// integer parses the field's raw number text, so fractions, exponents and int64 overflow are invalid
+// instead of being rounded through a float.
 func (l *rawLine) integer(name string) int64 {
 	v := l.root.Get(name)
-	switch {
-	case v.Type == ojson.Null:
+	switch v.Type {
+	case ojson.Null:
 		return 0
-	case v.Type == ojson.Number && v.Float() == float64(v.Int()):
-		return v.Int()
+	case ojson.Number:
+		if n, err := strconv.ParseInt(v.Raw, 10, 64); err == nil {
+			return n
+		}
 	}
 	l.valid = false
 	return 0
