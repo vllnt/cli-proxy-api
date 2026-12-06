@@ -79,6 +79,9 @@ func TestQueryLatencyOnSyntheticMonth(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds a 30-day store; skipped with -short")
 	}
+	if raceEnabled {
+		t.Skip("the race detector slows queries several times; latency is measured without it")
+	}
 	clock := newFakeClock("2026-12-01T12:00:00Z")
 	s := newTestService(t, clock, nil)
 	cells := seedSyntheticMonth(t, s, clock.Now())
