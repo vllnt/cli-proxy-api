@@ -16,9 +16,9 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 		capable []string
 	}{
 		{name: "free", models: GetCodexFreeModels, capable: []string{"gpt-6-luna"}},
-		{name: "team", models: GetCodexTeamModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
-		{name: "plus", models: GetCodexPlusModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
-		{name: "pro", models: GetCodexProModels, capable: []string{"gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "team", models: GetCodexTeamModels, capable: []string{"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "plus", models: GetCodexPlusModels, capable: []string{"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
+		{name: "pro", models: GetCodexProModels, capable: []string{"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}},
 	} {
 		t.Run(tier.name, func(t *testing.T) {
 			byID := make(map[string]*ModelInfo)
@@ -70,6 +70,68 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 			}
 		})
 	}
+}
+
+func codexModelIDs(models []*ModelInfo) map[string]*ModelInfo {
+	byID := make(map[string]*ModelInfo, len(models))
+	for _, info := range models {
+		if info != nil {
+			byID[info.ID] = info
+		}
+	}
+	return byID
+}
+
+func TestCodexPaidTiersIncludeGPT62AndKeepOlderModels(t *testing.T) {
+	newIDs := []string{"gpt-6.2-astra", "gpt-6.2-sol"}
+	olderIDs := []string{
+		"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6-chat-thinking",
+		"gpt-6.1-sol", "gpt-6.1-terra",
+		"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
+		"codex-auto-review",
+	}
+	wantEfforts := []string{"low", "medium", "high", "xhigh", "max"}
+	for _, tier := range []struct {
+		name   string
+		models func() []*ModelInfo
+	}{
+		{name: "team", models: GetCodexTeamModels},
+		{name: "plus", models: GetCodexPlusModels},
+		{name: "pro", models: GetCodexProModels},
+	} {
+		t.Run(tier.name, func(t *testing.T) {
+			byID := codexModelIDs(tier.models())
+			for _, id := range newIDs {
+				info := byID[id]
+				if info == nil {
+					t.Errorf("%s is missing", id)
+					continue
+				}
+				if info.Thinking == nil || !reflect.DeepEqual(info.Thinking.Levels, wantEfforts) {
+					t.Errorf("%s thinking = %+v, want levels %v", id, info.Thinking, wantEfforts)
+				}
+			}
+			for _, id := range olderIDs {
+				if byID[id] == nil {
+					t.Errorf("older model %s is missing", id)
+				}
+			}
+		})
+	}
+
+	t.Run("free tier is unchanged", func(t *testing.T) {
+		byID := codexModelIDs(GetCodexFreeModels())
+		for _, id := range newIDs {
+			if byID[id] != nil {
+				t.Errorf("free tier unexpectedly lists %s", id)
+			}
+		}
+		for _, id := range []string{"gpt-6-luna", "gpt-6.1-terra", "gpt-5.6-terra", "gpt-5.6-luna"} {
+			if byID[id] == nil {
+				t.Errorf("free tier lost %s", id)
+			}
+		}
+	})
 }
 
 func TestGetStaticModelDefinitionsByChannelSupportsGeminiInteractions(t *testing.T) {
