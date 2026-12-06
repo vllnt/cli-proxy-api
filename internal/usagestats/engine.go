@@ -392,7 +392,8 @@ type segment struct {
 }
 
 // segments splits the 5m-aligned [lo, hi) into parts read from the coarsest retained level, up to top,
-// whose buckets fit in the range whole. Partial coarse buckets at the edges come from finer levels.
+// whose buckets fit in the range whole. Partial coarse buckets at the edges come from finer levels, and
+// so does the part of a level that retention already removed (the split is at its first retained bucket).
 func (r *reader) segments(top Granularity, lo, hi int64) []segment {
 	var out []segment
 	var split func(g Granularity, lo, hi int64, side int8)
@@ -405,7 +406,10 @@ func (r *reader) segments(top Granularity, lo, hi int64) []segment {
 			return
 		}
 		cLo, cHi := ceilTo(g, lo), g.Floor(hi)
-		if cLo >= cHi || !r.usable(g, cLo) {
+		if cLo < cHi && !r.usable(g, cLo) {
+			cLo = r.firstRetained(g)
+		}
+		if cLo >= cHi {
 			split(g-1, lo, hi, side)
 			return
 		}
@@ -421,10 +425,28 @@ func (r *reader) segments(top Granularity, lo, hi int64) []segment {
 	return out
 }
 
+// firstRetained returns the start of the first level-g bucket that retention keeps.
+func (r *reader) firstRetained(g Granularity) int64 {
+	if r.set.retention[g] <= 0 {
+		return math.MinInt64
+	}
+	return ceilTo(g, r.now.Add(-r.set.retention[g]).Unix())
+}
+
+// firstRetainedUpTo returns the earliest time that some level up to top still holds.
+func (r *reader) firstRetainedUpTo(top Granularity) int64 {
+	first := int64(math.MaxInt64)
+	for g := G5m; g <= top; g++ {
+		first = min(first, r.firstRetained(g))
+	}
+	return first
+}
+
 // effectiveRange returns the range that cover(top, ...) answers exactly for [from, to). It starts at
 // [floor_5m(from), ceil_5m(to)); wherever a part would need buckets that retention already removed, the
-// edge holding that part is widened to the next coarser bucket, so no expired level is read as if
-// complete. Where no level holds the data any more, the range starts after it instead.
+// range is widened to the first coarser level (1h, then 1d) whose buckets cover it, so no expired level
+// is read as if complete. Only where no level up to top holds the data any more does the range start
+// after it instead.
 func (r *reader) effectiveRange(top Granularity, from, to time.Time) (lo, hi int64) {
 	lo, hi = G5m.Floor(from.Unix()), ceilTo(G5m, to.Unix())
 	for i := 0; i < 4*int(numGranularities) && lo < hi; i++ {
@@ -439,17 +461,25 @@ func (r *reader) effectiveRange(top Granularity, from, to time.Time) (lo, hi int
 		if bad == nil {
 			return lo, hi
 		}
+		// Widen to the first coarser level (1h, then 1d) that changes the range: the edge holding the
+		// part first, else the other edge, so that a bucket of that level fits.
 		nLo, nHi := lo, hi
-		if bad.g < top {
-			next := bad.g + 1
-			if bad.side < 0 || (bad.side == 0 && next.Floor(lo) != lo) {
-				nLo = next.Floor(lo)
-			} else {
-				nHi = ceilTo(next, hi)
+		for k := bad.g + 1; k <= top && nLo == lo && nHi == hi; k++ {
+			wLo, wHi := k.Floor(lo), ceilTo(k, hi)
+			switch {
+			case bad.side > 0 && wHi != hi:
+				nHi = wHi
+			case wLo != lo:
+				nLo = wLo
+			default:
+				nHi = wHi
 			}
 		}
 		if nLo == lo && nHi == hi {
-			nLo = ceilTo(bad.g, r.now.Add(-r.set.retention[bad.g]).Unix())
+			// No level up to top retains this part any more, so the range starts where one does.
+			if nLo = r.firstRetainedUpTo(top); nLo <= lo {
+				break
+			}
 		}
 		lo, hi = nLo, nHi
 	}

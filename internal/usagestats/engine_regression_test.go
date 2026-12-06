@@ -124,33 +124,50 @@ func TestEffectiveRangeNeverOverclaimsExpiredFineBuckets(t *testing.T) {
 }
 
 // With retention removing fine buckets, cover over the effective range must equal the raw events in
-// that range, whatever the edges and the top level.
+// that range, and the effective range must keep everything a retained level still holds. Edges are
+// drawn from each retention zone (5m kept; 5m expired but 1h kept; only 1d kept) and ranges cross both
+// boundaries.
 func TestEffectiveRangeMatchesRawEventsUnderRetention(t *testing.T) {
 	clock := newFakeClock("2026-12-05T12:02:00Z")
 	s := newTestService(t, clock, func(u *config.UsageStatsConfig) {
 		u.Retention = config.UsageStatsRetention{FiveMinute: "6h", Hourly: "48h", Daily: "0"}
 	})
 	rng := rand.New(rand.NewSource(11))
-	start := mustTime(t, "2026-12-01T00:00:00Z")
-	span := clock.Now().Sub(start)
+	now := clock.Now()
+	start := mustTime(t, "2026-11-30T00:00:00Z")
+	zones := [][2]time.Time{
+		{start, now.Add(-48 * time.Hour)},                   // only 1d kept
+		{now.Add(-48 * time.Hour), now.Add(-6 * time.Hour)}, // 1h and 1d kept
+		{now.Add(-6 * time.Hour), now},                      // every level kept
+	}
+	in := func(z [2]time.Time) time.Time { return z[0].Add(time.Duration(rng.Int63n(int64(z[1].Sub(z[0]))))) }
 	type raw struct {
 		at     int64
 		tokens int64
 	}
 	var events []raw
-	for i := 0; i < 2000; i++ {
-		at := start.Add(time.Duration(rng.Int63n(int64(span))))
+	for i := 0; i < 3000; i++ {
+		at := in([2]time.Time{start, now})
 		tokens := int64(1 + rng.Intn(100))
 		ingest(s, record(credTeamA, "model-a", "", at, tokens, 0))
 		events = append(events, raw{at: at.Unix(), tokens: tokens})
 	}
 	mustFlush(t, s)
 	err := s.withReader(Query{}, func(r *reader) error {
-		for i := 0; i < 300; i++ {
-			from := start.Add(time.Duration(rng.Int63n(int64(span))))
-			to := from.Add(time.Duration(1 + rng.Int63n(int64(30*time.Hour))))
+		for i := 0; i < 600; i++ {
+			zFrom := rng.Intn(len(zones))
+			zTo := zFrom + rng.Intn(len(zones)-zFrom)
+			from, to := in(zones[zFrom]), in(zones[zTo])
+			if !from.Before(to) {
+				from, to = to, from.Add(time.Second)
+			}
 			for top := G5m; top < numGranularities; top++ {
 				lo, hi := r.effectiveRange(top, from, to)
+				kept := r.firstRetainedUpTo(top)
+				if to.Unix() > kept && (hi < to.Unix() || lo > max(from.Unix(), kept)) {
+					t.Fatalf("%s [%s, %s): effective [%s, %s) drops retained data", top, from, to,
+						time.Unix(lo, 0).UTC(), time.Unix(hi, 0).UTC())
+				}
 				var want, got int64
 				for _, ev := range events {
 					if ev.at >= lo && ev.at < hi {
@@ -168,5 +185,36 @@ func TestEffectiveRangeMatchesRawEventsUnderRetention(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// With default retention, a range whose edges fall where only daily buckets remain widens to whole days
+// instead of coming back empty.
+func TestEffectiveRangeWidensToRetainedDays(t *testing.T) {
+	clock := newFakeClock("2026-12-05T12:02:00Z")
+	s := newTestService(t, clock, nil)
+	ingest(s,
+		record(credTeamA, "model-a", "", mustTime(t, "2026-09-01T10:30:00Z"), 100, 0),
+		record(credTeamA, "model-a", "", mustTime(t, "2026-09-02T10:30:00Z"), 100, 0),
+	)
+	mustFlush(t, s)
+	const params = "from=2026-09-01T10:00:00Z&to=2026-09-02T12:00:00Z"
+	want := Effective{From: "2026-09-01T00:00:00Z", To: "2026-09-03T00:00:00Z"}
+	if out := summary(t, s, params); out.Totals.TotalTokens != 200 || out.Effective != want {
+		t.Fatalf("summary = %d tokens over %+v, want 200 over %+v", out.Totals.TotalTokens, out.Effective, want)
+	}
+	ts := timeseries(t, s, params)
+	var sum float64
+	for _, series := range ts.Series {
+		for _, v := range series.Values {
+			sum += v
+		}
+	}
+	if sum != 200 || ts.Effective != want {
+		t.Fatalf("timeseries = %v over %+v, want 200 over %+v", sum, ts.Effective, want)
+	}
+	board := leaderboard(t, s, params)
+	if len(board.Rows) != 1 || board.Rows[0].TotalTokens != 200 || board.Effective != want {
+		t.Fatalf("leaderboard = %+v over %+v", board.Rows, board.Effective)
 	}
 }
