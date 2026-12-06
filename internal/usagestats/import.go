@@ -2,13 +2,13 @@ package usagestats
 
 import (
 	"bufio"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
@@ -20,65 +20,110 @@ const maxImportLine = 4 << 20
 
 // ImportSummary is printed after a backfill.
 type ImportSummary struct {
-	Read              int    `json:"read"`
-	Imported          int    `json:"imported"`
-	SkippedAfterUntil int    `json:"skipped_after_until"`
-	Invalid           int    `json:"invalid"`
-	From              string `json:"from"`
-	Until             string `json:"until"`
+	Read              int
+	Imported          int
+	SkippedAfterUntil int
+	Invalid           int
+	From              string
+	Until             string
 }
 
-// importLine is one raw usage event as the usage queue emits it.
-type importLine struct {
-	TS                  string `json:"ts"`
-	KeyID               string `json:"key_id"`
-	Model               string `json:"model"`
-	Provider            string `json:"provider"`
-	ExecutorType        string `json:"executor_type"`
-	ReasoningEffort     string `json:"reasoning_effort"`
-	Failed              bool   `json:"failed"`
-	InputTokens         int64  `json:"input_tokens"`
-	OutputTokens        int64  `json:"output_tokens"`
-	ReasoningTokens     int64  `json:"reasoning_tokens"`
-	CachedTokens        int64  `json:"cached_tokens"`
-	CacheReadTokens     int64  `json:"cache_read_tokens"`
-	CacheCreationTokens int64  `json:"cache_creation_tokens"`
-	TotalTokens         int64  `json:"total_tokens"`
+// JSON renders the summary line printed by the CLI.
+func (s ImportSummary) JSON() ([]byte, error) {
+	doc := ojson.NewDocString("{}")
+	for _, f := range []struct {
+		path  string
+		value any
+	}{
+		{"read", s.Read}, {"imported", s.Imported}, {"skipped_after_until", s.SkippedAfterUntil},
+		{"invalid", s.Invalid}, {"from", s.From}, {"until", s.Until},
+	} {
+		if err := doc.Set(f.path, f.value); err != nil {
+			return nil, fmt.Errorf("usage-stats import: encode summary: %w", err)
+		}
+	}
+	return doc.Bytes(), nil
+}
+
+// rawLine reads the fields of one raw usage event. A field of the wrong JSON type makes the line invalid.
+type rawLine struct {
+	root  ojson.Result
+	valid bool
+}
+
+func (l *rawLine) str(name string) string {
+	v := l.root.Get(name)
+	switch v.Type {
+	case ojson.String:
+		return v.String()
+	case ojson.Null:
+		return ""
+	}
+	l.valid = false
+	return ""
+}
+
+func (l *rawLine) integer(name string) int64 {
+	v := l.root.Get(name)
+	switch {
+	case v.Type == ojson.Null:
+		return 0
+	case v.Type == ojson.Number && v.Float() == float64(v.Int()):
+		return v.Int()
+	}
+	l.valid = false
+	return 0
+}
+
+func (l *rawLine) boolean(name string) bool {
+	v := l.root.Get(name)
+	switch v.Type {
+	case ojson.True:
+		return true
+	case ojson.False, ojson.Null:
+		return false
+	}
+	l.valid = false
+	return false
 }
 
 // eventFromLine parses one line. It builds a Detail from the raw token fields without a breakdown,
 // so normalizeEvent rebuilds the breakdown exactly as live ingestion does for such a record.
 func eventFromLine(raw []byte) (Event, bool) {
-	var l importLine
-	if err := json.Unmarshal(raw, &l); err != nil {
+	if !ojson.ValidBytes(raw) {
 		return Event{}, false
 	}
-	ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(l.TS))
+	l := &rawLine{root: ojson.ParseBytes(raw), valid: true}
+	if !l.root.IsObject() {
+		return Event{}, false
+	}
+	ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(l.str("ts")))
 	if err != nil {
 		return Event{}, false
 	}
-	keyID := strings.TrimSpace(l.KeyID)
-	if !ValidKeyID(keyID) {
-		return Event{}, false
-	}
-	return Event{
+	keyID := strings.TrimSpace(l.str("key_id"))
+	ev := Event{
 		TS:           ts.UTC(),
 		KeyID:        keyID,
-		Model:        l.Model,
-		Provider:     l.Provider,
-		ExecutorType: l.ExecutorType,
-		Effort:       l.ReasoningEffort,
-		Failed:       l.Failed,
+		Model:        l.str("model"),
+		Provider:     l.str("provider"),
+		ExecutorType: l.str("executor_type"),
+		Effort:       l.str("reasoning_effort"),
+		Failed:       l.boolean("failed"),
 		Detail: coreusage.Detail{
-			InputTokens:         l.InputTokens,
-			OutputTokens:        l.OutputTokens,
-			ReasoningTokens:     l.ReasoningTokens,
-			CachedTokens:        l.CachedTokens,
-			CacheReadTokens:     l.CacheReadTokens,
-			CacheCreationTokens: l.CacheCreationTokens,
-			TotalTokens:         l.TotalTokens,
+			InputTokens:         l.integer("input_tokens"),
+			OutputTokens:        l.integer("output_tokens"),
+			ReasoningTokens:     l.integer("reasoning_tokens"),
+			CachedTokens:        l.integer("cached_tokens"),
+			CacheReadTokens:     l.integer("cache_read_tokens"),
+			CacheCreationTokens: l.integer("cache_creation_tokens"),
+			TotalTokens:         l.integer("total_tokens"),
 		},
-	}, true
+	}
+	if !l.valid || !ValidKeyID(keyID) {
+		return Event{}, false
+	}
+	return ev, true
 }
 
 // forEachLine calls fn for every non-empty line of the file.
@@ -125,7 +170,7 @@ func Import(store *Store, path string, until, now time.Time, retention [numGranu
 	if until.IsZero() {
 		return sum, fmt.Errorf("usage-stats import: --usage-stats-import-until is required")
 	}
-	if until.Unix()%int64(G5m.Step()/time.Second) != 0 {
+	if until.Nanosecond() != 0 || until.Unix()%int64(G5m.Step()/time.Second) != 0 {
 		return sum, fmt.Errorf("usage-stats import: until must be aligned to 5 minutes")
 	}
 	if until.After(now) {

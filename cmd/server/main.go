@@ -5,7 +5,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -1051,9 +1050,9 @@ func runUsageStatsImport(cfg *config.Config, path, until string) int {
 		log.Errorf("usage-stats import failed: %v", errImport)
 		return 1
 	}
-	out, errMarshal := json.Marshal(summary)
-	if errMarshal != nil {
-		log.Errorf("usage-stats import: encode summary: %v", errMarshal)
+	out, errEncode := summary.JSON()
+	if errEncode != nil {
+		log.Errorf("%v", errEncode)
 		return 1
 	}
 	fmt.Println(string(out))
