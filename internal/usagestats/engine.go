@@ -1,6 +1,8 @@
 package usagestats
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"math"
 	"sort"
@@ -136,6 +138,14 @@ func defaultBudgetLookup(label string) *BudgetInfo {
 	return &BudgetInfo{UsedPct: u.UsedPct, Window: u.Window, Limit: u.Limit, Mode: u.Mode}
 }
 
+// dimInfo is what a query needs to know about one distinct dimension tuple. Rows with the same
+// tuple share it, so a scan does one map lookup per row instead of one per filter, price and set.
+type dimInfo struct {
+	parts   [4]string // key id, model, provider, effort
+	matched bool
+	price   *price
+}
+
 // acc accumulates counters, weighted tokens and cost.
 type acc struct {
 	Counters
@@ -145,24 +155,24 @@ type acc struct {
 	unpriced       map[string]struct{}
 }
 
-func (a *acc) add(p *pricer, model []byte, c *Counters) {
+func (a *acc) add(p *pricer, d *dimInfo, c *Counters) {
 	a.Counters.Add(*c)
 	a.weighted += p.weighted(c)
-	if cost, ok := p.cost(model, c); ok {
-		a.cost += cost
+	if v, ok := cost(d.price, c); ok {
+		a.cost += v
 		return
 	}
 	a.unpricedTokens += c.TotalTokens
-	if _, seen := a.unpriced[string(model)]; !seen {
+	if _, seen := a.unpriced[d.parts[1]]; !seen {
 		if a.unpriced == nil {
 			a.unpriced = make(map[string]struct{})
 		}
-		a.unpriced[string(model)] = struct{}{}
+		a.unpriced[d.parts[1]] = struct{}{}
 	}
 }
 
 func (a *acc) totals() Totals {
-	t := Totals{
+	return Totals{
 		Requests: a.Requests, Failed: a.Failed, InputTokens: a.InputTokens,
 		CacheReadTokens: a.CacheReadTokens, CacheWriteTokens: a.CacheWriteTokens,
 		OutputTokens: a.OutputTokens, ReasoningTokens: a.ReasoningTokens,
@@ -170,7 +180,6 @@ func (a *acc) totals() Totals {
 		WeightedTokens: round(a.weighted, 3), EstCostUSD: round(a.cost, 6),
 		UnpricedTokens: a.unpricedTokens, UnpricedModels: sortedSet(a.unpriced),
 	}
-	return t
 }
 
 func round(v float64, digits int) float64 {
@@ -217,12 +226,12 @@ func newFilter(q Query, set *settings) filter {
 	return f
 }
 
-func (f *filter) match(parts *[4][]byte) bool {
+func (f *filter) match(parts *[4]string) bool {
 	for i, m := range f {
 		if m == nil {
 			continue
 		}
-		if _, ok := m[string(parts[i])]; !ok {
+		if _, ok := m[parts[i]]; !ok {
 			return false
 		}
 	}
@@ -230,9 +239,9 @@ func (f *filter) match(parts *[4][]byte) bool {
 }
 
 type pendingCell struct {
-	start int64
-	parts [4][]byte
-	c     Counters
+	start  int64
+	suffix string // encoded dims, as in a stored key after the time prefix
+	c      Counters
 }
 
 // reader answers scans over the store merged with this process's unflushed cells.
@@ -244,6 +253,7 @@ type reader struct {
 	now     time.Time
 	filter  filter
 	pricer  *pricer
+	dims    map[string]*dimInfo
 }
 
 // withReader runs fn with a consistent view of the store plus pending cells.
@@ -261,8 +271,7 @@ func (s *Service) withReader(q Query, fn func(r *reader) error) error {
 		if importUntil != 0 && k.start < importUntil {
 			continue
 		}
-		pending = append(pending, pendingCell{start: k.start, c: c, parts: [4][]byte{
-			[]byte(k.dims.KeyID), []byte(k.dims.Model), []byte(k.dims.Provider), []byte(k.dims.Effort)}})
+		pending = append(pending, pendingCell{start: k.start, suffix: string(encodeKey(0, k.dims)[8:]), c: c})
 	}
 	s.mu.Unlock()
 	return set.store.read(func(tx *bbolt.Tx) error {
@@ -274,33 +283,123 @@ func (s *Service) withReader(q Query, fn func(r *reader) error) error {
 			now:     s.now(),
 			filter:  newFilter(q, set),
 			pricer:  newPricer(set.prices, set.weights),
+			dims:    make(map[string]*dimInfo),
 		}
 		return fn(r)
 	})
 }
 
-// scan calls fn for each cell of level g with bucket start in [from, to). matched reports whether the
-// cell passes the filters; unmatched cells are only passed when all is true.
-func (r *reader) scan(g Granularity, from, to time.Time, all bool, fn func(start int64, parts *[4][]byte, c *Counters, matched bool)) {
-	lo, hi := g.Floor(from.Unix()), to.Unix()
-	scanLevel(r.tx, g, lo, hi, func(start int64, parts [4][]byte, c *Counters) {
-		matched := r.filter.match(&parts)
-		if matched || all {
-			fn(start, &parts, c, matched)
+// info returns the shared dimInfo of an encoded dims suffix.
+func (r *reader) info(suffix []byte) *dimInfo {
+	if d, ok := r.dims[string(suffix)]; ok {
+		return d
+	}
+	d := &dimInfo{}
+	rest := suffix
+	for i := 0; i < 3; i++ {
+		j := bytes.IndexByte(rest, dimSep)
+		if j < 0 {
+			j = len(rest)
 		}
-	})
+		d.parts[i] = string(rest[:j])
+		if j < len(rest) {
+			rest = rest[j+1:]
+		} else {
+			rest = nil
+		}
+	}
+	d.parts[3] = string(rest)
+	d.matched = r.filter.match(&d.parts)
+	d.price = matchPrice(r.set.prices, d.parts[1])
+	r.dims[string(suffix)] = d
+	return d
+}
+
+// scanFn receives one cell: its bucket start at the scanned level, its dims and its counters.
+type scanFn func(start int64, d *dimInfo, c *Counters)
+
+// scanAligned calls fn for each cell of level g with bucket start in [lo, hi). Cells that do not pass
+// the filters are passed too when all is true (d.matched tells them apart).
+func (r *reader) scanAligned(g Granularity, lo, hi int64, all bool, fn scanFn) {
+	if lo >= hi {
+		return
+	}
+	if r.tx != nil {
+		if b := r.tx.Bucket(granularityInfo[g].bucket); b != nil {
+			var c Counters
+			cur := b.Cursor()
+			for k, v := cur.Seek(timeKey(lo)); len(k) >= 8; k, v = cur.Next() {
+				start := int64(binary.BigEndian.Uint64(k[:8]))
+				if start >= hi {
+					break
+				}
+				d := r.info(k[8:])
+				if (d.matched || all) && decodeCounters(v, &c) {
+					fn(start, d, &c)
+				}
+			}
+		}
+	}
 	for i := range r.pending {
 		p := &r.pending[i]
 		start := g.Floor(p.start)
 		if start < lo || start >= hi {
 			continue
 		}
-		matched := r.filter.match(&p.parts)
-		if matched || all {
+		d := r.info([]byte(p.suffix))
+		if d.matched || all {
 			c := p.c
-			fn(start, &p.parts, &c, matched)
+			fn(start, d, &c)
 		}
 	}
+}
+
+// scan calls fn for each level-g cell whose bucket overlaps [from, to) (from is floored to g).
+func (r *reader) scan(g Granularity, from, to time.Time, all bool, fn scanFn) {
+	r.scanAligned(g, g.Floor(from.Unix()), to.Unix(), all, fn)
+}
+
+// usable reports whether level g still holds buckets that start at lo.
+func (r *reader) usable(g Granularity, lo int64) bool {
+	ret := r.set.retention[g]
+	return ret <= 0 || lo >= r.now.Add(-ret).Unix()
+}
+
+// scanTotals visits the same data as scan(g, from, to) but reads whole hours and days from the
+// coarser levels, so a range total touches far fewer rows. The bucket start passed to fn is that of
+// the level actually read. Use it only where per-bucket values are not needed.
+func (r *reader) scanTotals(g Granularity, from, to time.Time, all bool, fn scanFn) {
+	lo := g.Floor(from.Unix())
+	hi := ceilTo(g, to.Unix())
+	r.scanExact(g, lo, hi, all, fn)
+}
+
+func (r *reader) scanExact(g Granularity, lo, hi int64, all bool, fn scanFn) {
+	if lo >= hi {
+		return
+	}
+	if g == G1d || !r.usable(g+1, lo) {
+		r.scanAligned(g, lo, hi, all, fn)
+		return
+	}
+	coarse := g + 1
+	cLo, cHi := ceilTo(coarse, lo), coarse.Floor(hi)
+	if cLo >= cHi {
+		r.scanAligned(g, lo, hi, all, fn)
+		return
+	}
+	r.scanAligned(g, lo, cLo, all, fn)
+	r.scanExact(coarse, cLo, cHi, all, fn)
+	r.scanAligned(g, cHi, hi, all, fn)
+}
+
+// ceilTo rounds ts up to a level-g bucket boundary.
+func ceilTo(g Granularity, ts int64) int64 {
+	f := g.Floor(ts)
+	if f == ts {
+		return ts
+	}
+	return f + int64(g.Step()/time.Second)
 }
 
 func (r *reader) granularity(requested string, from, to time.Time) Granularity {
@@ -352,27 +451,31 @@ func (s *Service) summary(q Query) (*SummaryResponse, error) {
 	err := s.withReader(q, func(r *reader) error {
 		g := r.granularity(q.Granularity, q.From, q.To)
 		var total acc
-		seen := [4]map[string]struct{}{{}, {}, {}, {}}
-		r.scan(g, q.From, q.To, true, func(_ int64, parts *[4][]byte, c *Counters, matched bool) {
-			for i := range seen {
-				if _, ok := seen[i][string(parts[i])]; !ok {
-					seen[i][string(parts[i])] = struct{}{}
-				}
-			}
-			if matched {
-				total.add(r.pricer, parts[1], c)
+		r.scanTotals(g, q.From, q.To, true, func(_ int64, d *dimInfo, c *Counters) {
+			if d.matched {
+				total.add(r.pricer, d, c)
 			}
 		})
+		// Every dimInfo built so far was seen in the range, matched or not.
+		var seen [4]map[string]struct{}
+		for i := range seen {
+			seen[i] = make(map[string]struct{})
+		}
+		for _, d := range r.dims {
+			for i := range seen {
+				seen[i][d.parts[i]] = struct{}{}
+			}
+		}
 
 		day0 := time.Unix(G1d.Floor(r.now.Unix()), 0).UTC()
 		var today, week, month acc
-		r.scan(G1d, day0.AddDate(0, 0, -29), r.now.Add(time.Second), false, func(start int64, parts *[4][]byte, c *Counters, _ bool) {
-			month.add(r.pricer, parts[1], c)
+		r.scan(G1d, day0.AddDate(0, 0, -29), r.now.Add(time.Second), false, func(start int64, d *dimInfo, c *Counters) {
+			month.add(r.pricer, d, c)
 			if start >= day0.AddDate(0, 0, -6).Unix() {
-				week.add(r.pricer, parts[1], c)
+				week.add(r.pricer, d, c)
 			}
 			if start >= day0.Unix() {
-				today.add(r.pricer, parts[1], c)
+				today.add(r.pricer, d, c)
 			}
 		})
 
@@ -400,15 +503,15 @@ func (s *Service) summary(q Query) (*SummaryResponse, error) {
 }
 
 // metricValue returns the metric of one cell.
-func (r *reader) metricValue(metric string, model []byte, c *Counters) float64 {
+func (r *reader) metricValue(metric string, d *dimInfo, c *Counters) float64 {
 	switch metric {
 	case MetricRequests:
 		return float64(c.Requests)
 	case MetricWeightedTokens:
 		return r.pricer.weighted(c)
 	case MetricCost:
-		cost, _ := r.pricer.cost(model, c)
-		return cost
+		v, _ := cost(d.price, c)
+		return v
 	default:
 		return float64(c.TotalTokens)
 	}
@@ -452,17 +555,23 @@ func (s *Service) timeseries(q Query) (*TimeseriesResponse, error) {
 		}
 		idx := groupIndex(q.GroupBy)
 		series := make(map[string][]float64)
-		r.scan(g, q.From, q.To, false, func(start int64, parts *[4][]byte, c *Counters, _ bool) {
+		var lastID string
+		var last []float64
+		r.scan(g, q.From, q.To, false, func(start int64, d *dimInfo, c *Counters) {
 			id := "total"
 			if idx >= 0 {
-				id = string(parts[idx])
+				id = d.parts[idx]
 			}
-			values, ok := series[id]
-			if !ok {
-				values = make([]float64, n)
-				series[id] = values
+			values := last
+			if values == nil || id != lastID {
+				var ok bool
+				if values, ok = series[id]; !ok {
+					values = make([]float64, n)
+					series[id] = values
+				}
+				lastID, last = id, values
 			}
-			values[(start-first)/step] += r.metricValue(q.Metric, parts[1], c)
+			values[(start-first)/step] += r.metricValue(q.Metric, d, c)
 		})
 		list := make([]Series, 0, len(series))
 		for id, values := range series {
@@ -526,22 +635,21 @@ func (s *Service) leaderboard(q Query) (*LeaderboardResponse, error) {
 		g := r.granularity(q.Granularity, q.From, q.To)
 		groups := make(map[string]*acc)
 		var total acc
-		r.scan(g, q.From, q.To, false, func(_ int64, parts *[4][]byte, c *Counters, _ bool) {
-			a := groups[string(parts[idx])]
+		r.scanTotals(g, q.From, q.To, false, func(_ int64, d *dimInfo, c *Counters) {
+			a := groups[d.parts[idx]]
 			if a == nil {
 				a = &acc{}
-				groups[string(parts[idx])] = a
+				groups[d.parts[idx]] = a
 			}
-			a.add(r.pricer, parts[1], c)
-			total.add(r.pricer, parts[1], c)
+			a.add(r.pricer, d, c)
+			total.add(r.pricer, d, c)
 		})
 
-		// tokensBy sums total tokens (and cost) per group over another window.
-		tokensBy := func(from, to time.Time, withCost bool) map[string]*PreviousTotals {
+		// tokensBy sums total tokens (and cost) per listed group over another window.
+		tokensBy := func(from, to time.Time) map[string]*PreviousTotals {
 			res := make(map[string]*PreviousTotals)
-			wg := r.granularity("auto", from, to)
-			r.scan(wg, from, to, false, func(_ int64, parts *[4][]byte, c *Counters, _ bool) {
-				id := string(parts[idx])
+			r.scanTotals(r.granularity("auto", from, to), from, to, false, func(_ int64, d *dimInfo, c *Counters) {
+				id := d.parts[idx]
 				if _, ok := groups[id]; !ok {
 					return
 				}
@@ -551,17 +659,15 @@ func (s *Service) leaderboard(q Query) (*LeaderboardResponse, error) {
 					res[id] = p
 				}
 				p.TotalTokens += c.TotalTokens
-				if withCost {
-					cost, _ := r.pricer.cost(parts[1], c)
-					p.EstCostUSD += cost
-				}
+				v, _ := cost(d.price, c)
+				p.EstCostUSD += v
 			})
 			return res
 		}
 		span := q.To.Sub(q.From)
-		previous := tokensBy(q.From.Add(-span), q.From, true)
-		last24 := tokensBy(q.To.Add(-24*time.Hour), q.To, false)
-		baseline := tokensBy(q.To.Add(-8*24*time.Hour), q.To.Add(-24*time.Hour), false)
+		previous := tokensBy(q.From.Add(-span), q.From)
+		last24 := tokensBy(q.To.Add(-24*time.Hour), q.To)
+		baseline := tokensBy(q.To.Add(-8*24*time.Hour), q.To.Add(-24*time.Hour))
 
 		totals := total.totals()
 		rows := make([]LeaderboardRow, 0, len(groups))

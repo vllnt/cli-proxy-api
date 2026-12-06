@@ -179,3 +179,13 @@ func storedCells(t *testing.T, store *Store, g Granularity) map[string]Counters 
 }
 
 func storePath(s *Service) string { return filepath.Clean(s.cfg.Load().store.path) }
+
+// scanLevel calls fn for every stored cell of level g whose bucket start is in [from, to).
+func scanLevel(tx *bbolt.Tx, g Granularity, from, to int64, fn func(start int64, parts [4][]byte, c *Counters)) {
+	if tx == nil {
+		return
+	}
+	scanBucket(tx.Bucket(granularityInfo[g].bucket), from, to, func(start int64, parts [4][]byte, _ []byte, c *Counters) {
+		fn(start, parts, c)
+	})
+}

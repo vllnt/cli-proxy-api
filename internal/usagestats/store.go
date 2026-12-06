@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -262,8 +263,14 @@ func (s *Store) write(cells map[cell]Counters, opts writeOpts) (res writeResult,
 			}
 		}
 		for g := G5m; g < numGranularities; g++ {
-			for key, delta := range merged[g] {
-				if errAdd := addCounters(levels[g], []byte(key), delta, 1); errAdd != nil {
+			// Sorted puts append to bbolt pages instead of inserting in the middle of them.
+			keys := make([]string, 0, len(merged[g]))
+			for key := range merged[g] {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+			for _, key := range keys {
+				if errAdd := addCounters(levels[g], []byte(key), merged[g][key], 1); errAdd != nil {
 					return errAdd
 				}
 			}
@@ -444,16 +451,6 @@ func readMeta(tx *bbolt.Tx) storeMeta {
 		}
 	}
 	return m
-}
-
-// scanLevel calls fn for every stored cell of level g whose bucket start is in [from, to).
-func scanLevel(tx *bbolt.Tx, g Granularity, from, to int64, fn func(start int64, parts [4][]byte, c *Counters)) {
-	if tx == nil {
-		return
-	}
-	scanBucket(tx.Bucket(granularityInfo[g].bucket), from, to, func(start int64, parts [4][]byte, _ []byte, c *Counters) {
-		fn(start, parts, c)
-	})
 }
 
 func scanBucket(b *bbolt.Bucket, from, to int64, fn func(start int64, parts [4][]byte, key []byte, c *Counters)) {

@@ -2,7 +2,9 @@ package usagestats
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"math/rand"
 	"net/url"
 	"path/filepath"
 	"reflect"
@@ -374,5 +376,38 @@ func TestDisabledServiceIgnoresUsageAndRefusesQueries(t *testing.T) {
 	s.Apply(home)
 	if s.Enabled() {
 		t.Fatal("Home mode must disable usage stats")
+	}
+}
+
+func TestScanTotalsMatchesFineScan(t *testing.T) {
+	clock := newFakeClock("2026-12-05T12:00:00Z")
+	s := newTestService(t, clock, nil)
+	rng := rand.New(rand.NewSource(7))
+	start := mustTime(t, "2026-12-01T00:00:00Z")
+	for i := 0; i < 3000; i++ {
+		at := start.Add(time.Duration(rng.Int63n(int64(4*24*time.Hour + 12*time.Hour))))
+		cred := []string{credTeamA, credCIBot, credBatch}[rng.Intn(3)]
+		ingest(s, record(cred, fmt.Sprintf("model-%d", rng.Intn(4)), "", at, int64(rng.Intn(100)), 1))
+		if i == 2000 {
+			mustFlush(t, s) // the rest stays pending
+		}
+	}
+	err := s.withReader(Query{}, func(r *reader) error {
+		for i := 0; i < 200; i++ {
+			from := start.Add(time.Duration(rng.Int63n(int64(4 * 24 * time.Hour))))
+			to := from.Add(time.Duration(1 + rng.Int63n(int64(36*time.Hour))))
+			for g := G5m; g < numGranularities; g++ {
+				var fine, coarse Counters
+				r.scan(g, from, to, false, func(_ int64, _ *dimInfo, c *Counters) { fine.Add(*c) })
+				r.scanTotals(g, from, to, false, func(_ int64, _ *dimInfo, c *Counters) { coarse.Add(*c) })
+				if fine != coarse {
+					t.Fatalf("%s [%s, %s): fine %+v != coarse %+v", g, from, to, fine, coarse)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

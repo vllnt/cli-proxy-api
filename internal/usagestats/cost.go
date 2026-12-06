@@ -62,25 +62,14 @@ func matchPrice(prices []price, model string) *price {
 	return nil
 }
 
-// pricer computes cost and weighted tokens for counters. It memoizes the price per model and is
-// used by one query at a time.
+// pricer computes cost and weighted tokens for counters.
 type pricer struct {
 	prices  []price
 	weights weights
-	memo    map[string]*price
 }
 
 func newPricer(prices []price, w weights) *pricer {
-	return &pricer{prices: prices, weights: w, memo: make(map[string]*price)}
-}
-
-func (p *pricer) priceFor(model []byte) (*price, bool) {
-	if pr, ok := p.memo[string(model)]; ok {
-		return pr, pr != nil
-	}
-	pr := matchPrice(p.prices, string(model))
-	p.memo[string(model)] = pr
-	return pr, pr != nil
+	return &pricer{prices: prices, weights: w}
 }
 
 // weighted returns the weighted tokens of c. Unclassified tokens count at weight 1, as in budgets.
@@ -91,11 +80,10 @@ func (p *pricer) weighted(c *Counters) float64 {
 		float64(c.UnclassifiedTokens)
 }
 
-// cost returns the estimated USD cost of c for the model, and false when the model has no price.
+// cost returns the estimated USD cost of c at pr, and false when pr is nil (unpriced model).
 // Unclassified tokens are charged at the input price.
-func (p *pricer) cost(model []byte, c *Counters) (float64, bool) {
-	pr, ok := p.priceFor(model)
-	if !ok {
+func cost(pr *price, c *Counters) (float64, bool) {
+	if pr == nil {
 		return 0, false
 	}
 	return float64(c.InputTokens+c.UnclassifiedTokens)*pr.input + float64(c.OutputTokens)*pr.output +
