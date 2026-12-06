@@ -1352,6 +1352,22 @@ multimedia:
   # to the credential that created them. Default: 3h.
   video-result-auth-cache-ttl: "3h"
 
+# Persistent usage stats per client API key, model, provider and effort (on by default).
+# Served read-only under /v8/management/observability/usage/stats. See docs/usage-stats.md.
+# Cost is an estimate computed at query time from the prices below; keys are stored as
+# "key-" + 8 hex digits of their sha256 and shown with their api-key-labels label.
+# usage-stats:
+#   enabled: true              # default true
+#   path: ""                   # default <auth-dir>/usage-stats.db
+#   flush-interval: 10s
+#   retention:                 # 0 keeps forever
+#     five-minute: 168h        # 7d
+#     hourly: 2160h            # 90d
+#     daily: 9600h             # 400d
+#   weights: {input: 1, output: 1, cache-write: 1, cache-read: 0.1}
+#   prices:                    # USD per 1M tokens; first matching pattern wins; * wildcard
+#     - {model: "claude-*-sonnet-*", input: 3, output: 15, cache-write: 3.75, cache-read: 0.3}
+
 # Application logs, request logs, usage aggregation, and profiling.
 observability:
   logs:

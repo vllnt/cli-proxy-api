@@ -141,6 +141,9 @@ retain the corresponding business operation's fields.
 | `/observability/logs/requests/<id>` | GET | Get a request log. |
 | `/observability/usage/api-keys` | GET | Get API-key usage. |
 | `/observability/usage/queue` | GET | Get queued usage events. |
+| `/observability/usage/stats/summary` | GET | Usage stats totals, KPI windows and dimensions ([usage-stats.md](usage-stats.md)). |
+| `/observability/usage/stats/timeseries` | GET | Usage stats time series by key, model, provider or effort. |
+| `/observability/usage/stats/leaderboard` | GET | Usage stats leaderboard with shares, trend and budget. |
 | `/credentials` | GET, POST, DELETE | List, upload, or delete credential files. |
 | `/credentials/models` | GET | Get credential models. |
 | `/credentials/download` | GET | Download a credential file. |

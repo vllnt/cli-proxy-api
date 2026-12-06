@@ -133,3 +133,33 @@ func TestUsageStatsValidation(t *testing.T) {
 		})
 	}
 }
+
+// Operators enable custom settings by uncommenting the example block; it must load as written.
+func TestUsageStatsExampleUncommentsAndLoads(t *testing.T) {
+	example, err := os.ReadFile(filepath.Join("..", "..", "config.example.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.ReplaceAll(string(example), "\r\n", "\n"), "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.HasPrefix(line, "# usage-stats:") {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatal("config.example.yaml is missing the usage-stats example")
+	}
+	for i := start; i < len(lines) && strings.HasPrefix(lines[i], "#"); i++ {
+		lines[i] = strings.TrimPrefix(strings.TrimPrefix(lines[i], "#"), " ")
+	}
+	cfg, err := ParseConfigBytes([]byte(strings.Join(lines, "\n")))
+	if err != nil {
+		t.Fatalf("uncommented example must load: %v", err)
+	}
+	u := cfg.UsageStats
+	if !u.IsEnabled() || len(u.Prices) != 1 || u.Prices[0].Output != 15 || u.EffectiveFlushInterval() != 10*time.Second {
+		t.Fatalf("usage-stats example = %+v", u)
+	}
+}
