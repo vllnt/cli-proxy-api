@@ -64,6 +64,8 @@ type Handler struct {
 	siwcOAuthFactory        func(*config.Config, string) siwcOAuthService
 	siwcCommitMu            sync.Mutex
 	pluginLoginSaveMu       sync.Mutex
+	apiCallCacheMu          sync.Mutex
+	apiCache                *apiCallCache
 }
 
 type configReloadSnapshot struct {
