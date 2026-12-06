@@ -37,10 +37,10 @@ API read ──> open read-only (250ms) ──> scan time range + merge this pro
   dropped (and the drop count is logged) instead of blocking. The hard cap also counts the cells a
   running flush holds, so repeated failed flushes never grow memory past it.
 - **Shutdown.** On graceful shutdown the usage manager delivers its queue first, then pending counters
-  are flushed. Shutdown waits for a flush already running; if writing fails it retries up to 50 times
-  (about 5 seconds) and then logs how many counter cells were lost. Setting `enabled: false` stops new
-  ingestion at once, but usage already accepted is still written to the previous store (on the next
-  tick or at shutdown).
+  are flushed. Shutdown waits for a flush already running and retries failed writes, all within one
+  5-second deadline (or the caller's deadline when earlier) that also bounds each wait for the file;
+  then it logs how many counter cells were lost. Setting `enabled: false` stops new ingestion at once,
+  but usage already accepted is still written to the previous store (on the next tick or at shutdown).
 - **Retention.** Each level is pruned at most once an hour (defaults: 5m 7d, 1h 90d, 1d 400d).
 
 Cost is **not** stored. It is computed at query time from the price table, so price changes apply to
@@ -96,8 +96,8 @@ Common parameters:
 Edges are exact at 5-minute precision: the range is read as `[floor_5m(from), ceil_5m(to))`, and a
 coarse bucket is only used where it lies wholly inside that range (partial hours and days are read from
 finer levels). Expired buckets are never read as if complete: where an edge would need 5m buckets that
-retention already removed, that edge is rounded out to the hour (or the day if hours have expired too),
-on either side. Every response carries `effective: {from, to}`, the range its numbers actually
+retention already removed, the range is rounded out to the hour (or to whole days if hours have expired
+too), on either side. Every response carries `effective: {from, to}`, the range its numbers actually
 cover. KPI windows and the leaderboard's previous window use the same rule.
 
 ### `GET /summary`
