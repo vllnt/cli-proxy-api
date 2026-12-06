@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/budget"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagestats"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
@@ -452,5 +453,60 @@ func TestStageHomeOverlayRejectsBudgets(t *testing.T) {
 	_, err := service.stageHomeOverlayWithClient(context.Background(), budgetServiceConfig(), nil)
 	if err == nil || !strings.Contains(err.Error(), "home config rejected") || strings.Contains(err.Error(), budgetServiceKey) {
 		t.Fatalf("stageHomeOverlayWithClient() error = %v, want a Home rejection that does not leak a key", err)
+	}
+}
+
+// isolateUsageStats installs a fresh process-wide usage stats service for the test.
+func isolateUsageStats(t *testing.T) *usagestats.Service {
+	t.Helper()
+	stats := usagestats.New()
+	previous := usagestats.SetDefault(stats)
+	t.Cleanup(func() { usagestats.SetDefault(previous) })
+	return stats
+}
+
+// Usage queued at shutdown reaches the usage stats file: the manager drains first, then stats flush.
+func TestShutdownFlushesQueuedUsageToUsageStats(t *testing.T) {
+	isolateBudgetEngine(t)
+	stats := isolateUsageStats(t)
+	cfg := &internalconfig.Config{AuthDir: t.TempDir()}
+	cfg.UsageStats.FlushInterval = "1h" // only the shutdown flush writes
+
+	manager := usage.NewManager(16)
+	gate := make(chan struct{})
+	manager.Register(blockingUsagePlugin{gate: gate}) // delivered before usage stats
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	startUsageStats(ctx, manager, cfg)
+	manager.Start(ctx)
+	manager.Publish(context.Background(), usage.Record{
+		Provider: "claude", Model: "model-a", RequestedAt: time.Now(),
+		Detail: usage.Detail{InputTokens: 70, OutputTokens: 30, TotalTokens: 100},
+	})
+	release := time.AfterFunc(50*time.Millisecond, func() { close(gate) })
+	t.Cleanup(func() {
+		if release.Stop() {
+			close(gate)
+		}
+	})
+	if !stopUsageAndFlushBudgets(context.Background(), manager, 5*time.Second) {
+		t.Fatal("shutdown reported an unfinished flush")
+	}
+	if stats.Running() {
+		t.Fatal("the usage stats flusher must be stopped after shutdown")
+	}
+
+	reader := usagestats.New()
+	reader.Apply(cfg)
+	q, err := usagestats.ParseQuery(usagestats.KindSummary, nil, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := reader.Summary(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Totals.Requests != 1 || out.Totals.TotalTokens != 100 {
+		t.Fatalf("stored totals = %+v, want the queued record", out.Totals)
 	}
 }

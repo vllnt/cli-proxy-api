@@ -3,12 +3,14 @@ package usagestats
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 )
@@ -126,8 +128,15 @@ func (s *Service) Apply(cfg *config.Config) {
 	next := &settings{generation: s.generation.Add(1)}
 	if cfg != nil && !cfg.Home.Enabled && cfg.UsageStats.IsEnabled() {
 		u := cfg.UsageStats
+		path, err := ResolvePath(cfg)
+		if err != nil {
+			log.WithError(err).Warn("usage-stats disabled: cannot resolve its file path")
+			s.cfg.Store(next)
+			s.cache.clear()
+			return
+		}
 		next.enabled = true
-		next.store = NewStore(u.EffectivePath(cfg.AuthDir))
+		next.store = NewStore(path)
 		if prev := s.cfg.Load(); prev != nil && prev.store != nil && prev.store.path == next.store.path {
 			next.store = prev.store
 		}
@@ -151,6 +160,14 @@ func (s *Service) Apply(cfg *config.Config) {
 	s.cfg.Store(next)
 	s.cache.clear()
 }
+
+// ResolvePath returns the absolute usage-stats file path for cfg ("~" expands to the home directory).
+func ResolvePath(cfg *config.Config) (string, error) {
+	return kvstore.ResolvePath(cfg.UsageStats.EffectivePath(cfg.AuthDir))
+}
+
+// Now returns the service clock's current time.
+func (s *Service) Now() time.Time { return s.now() }
 
 // Enabled reports whether the service records and serves usage stats.
 func (s *Service) Enabled() bool {
@@ -240,6 +257,13 @@ func (s *Service) run(ctx context.Context) {
 	}
 }
 
+// Running reports whether the flusher started by Start is running (FlushOnShutdown stops it).
+func (s *Service) Running() bool {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	return s.stopRun != nil
+}
+
 // Flush adds pending counters to the store. On failure they stay pending for the next attempt.
 func (s *Service) Flush() (err error) {
 	defer func() {
@@ -276,8 +300,11 @@ func (s *Service) Flush() (err error) {
 			}
 		}
 	}
-	if len(cells) == 0 && !prune {
-		return nil
+	if len(cells) == 0 {
+		// Nothing to add: only prune, and never create the file just for that.
+		if _, errStat := os.Stat(set.store.path); !prune || errStat != nil {
+			return nil
+		}
 	}
 	if len(cells) > 0 && !s.liveSinceWrite {
 		opts.liveSince = now
