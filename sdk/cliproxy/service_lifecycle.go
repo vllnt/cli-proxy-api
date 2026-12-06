@@ -84,6 +84,7 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	// After the KV store is configured, so the budget counters load their persisted totals.
 	startBudgets(ctx, usage.DefaultManager(), cfg)
+	startUsageStats(ctx, usage.DefaultManager(), cfg)
 
 	s.applyRetryConfig(cfg)
 	s.configureCooldownStateStore(cfg)

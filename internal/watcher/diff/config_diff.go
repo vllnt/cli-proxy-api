@@ -246,6 +246,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		newLabels, newRules := apiKeyBudgetCounts(newCfg.APIKeyBudgets)
 		changes = append(changes, fmt.Sprintf("api-key-budgets: labels %d -> %d, rules %d -> %d (contents redacted)", oldLabels, newLabels, oldRules, newRules))
 	}
+	if !reflect.DeepEqual(oldCfg.UsageStats, newCfg.UsageStats) {
+		changes = append(changes, fmt.Sprintf("usage-stats: updated (enabled %t -> %t, prices %d -> %d)", oldCfg.UsageStats.IsEnabled(), newCfg.UsageStats.IsEnabled(), len(oldCfg.UsageStats.Prices), len(newCfg.UsageStats.Prices)))
+	}
 	if len(oldCfg.GeminiKey) != len(newCfg.GeminiKey) {
 		changes = append(changes, fmt.Sprintf("gemini-api-key count: %d -> %d", len(oldCfg.GeminiKey), len(newCfg.GeminiKey)))
 	} else {

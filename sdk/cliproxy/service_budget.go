@@ -8,8 +8,28 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/budget"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagestats"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
+
+// usageStatsPluginName registers usage stats by name, so starting twice replaces it.
+const usageStatsPluginName = "usage-stats"
+
+// startUsageStats applies the usage-stats config, registers the service as a usage plugin and starts
+// its flusher until ctx is cancelled.
+func startUsageStats(ctx context.Context, manager *usage.Manager, cfg *config.Config) {
+	stats := usagestats.Default()
+	manager.RegisterNamed(usageStatsPluginName, stats)
+	stats.Apply(cfg)
+	stats.Start(ctx)
+}
+
+// flushUsageStats writes the pending usage stats to their file, retrying for at most wait.
+func flushUsageStats(ctx context.Context, wait time.Duration) {
+	flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
+	defer cancel()
+	usagestats.Default().FlushOnShutdown(flushCtx)
+}
 
 // budgetUsagePluginName registers the budget engine by name, so starting twice replaces it instead of
 // charging every record twice.
@@ -49,8 +69,8 @@ func flushBudgets(ctx context.Context) {
 }
 
 // stopUsageAndFlushBudgets stops the usage manager, waits (at most wait) for it to deliver the records
-// still queued, so the budget engine charges them, then flushes the budget counters (again at most
-// wait). It reports whether the store may be closed: false means the flush did not finish, a store write
+// still queued, so the budget engine and usage stats see them, flushes the usage stats file, then
+// flushes the budget counters (each flush again at most wait). It reports whether the store may be closed: false means the flush did not finish, a store write
 // may still be running and the caller must not close the store under it.
 //
 // Both waits are limited by wait alone, not by ctx: the shutdown context may already have ended, and the
@@ -59,14 +79,19 @@ func flushBudgets(ctx context.Context) {
 func stopUsageAndFlushBudgets(ctx context.Context, manager *usage.Manager, wait time.Duration) bool {
 	manager.Stop()
 	engine := budget.Default()
-	if !engine.Enabled() && !engine.HasCounters() {
+	stats := usagestats.Default()
+	statsActive := stats.Running() && (stats.Enabled() || stats.HasPending())
+	if !engine.Enabled() && !engine.HasCounters() && !statsActive {
 		return true
 	}
 
 	drainCtx, cancelDrain := context.WithTimeout(context.WithoutCancel(ctx), wait)
 	defer cancelDrain()
 	if !manager.WaitStopped(drainCtx) {
-		log.Warn("usage records were still queued at shutdown; api-key budgets may miss the last ones")
+		log.Warn("usage records were still queued at shutdown; api-key budgets and usage stats may miss the last ones")
+	}
+	if statsActive {
+		flushUsageStats(ctx, wait)
 	}
 	if !engine.HasCounters() {
 		return true

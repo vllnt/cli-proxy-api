@@ -1017,3 +1017,12 @@ func TestBuildConfigChangeDetails_SensitivePatternsReplace(t *testing.T) {
 		t.Fatalf("expected no diff between nil and empty SensitivePatternsReplace slices, got %v", noDiff)
 	}
 }
+
+func TestBuildConfigChangeDetails_UsageStats(t *testing.T) {
+	oldCfg := &config.Config{}
+	newCfg := &config.Config{UsageStats: config.UsageStatsConfig{Prices: []config.UsageStatsPrice{{Model: "model-*", Input: 1}}}}
+	expectContains(t, BuildConfigChangeDetails(oldCfg, newCfg), "usage-stats: updated (enabled true -> true, prices 0 -> 1)")
+	if details := BuildConfigChangeDetails(newCfg, newCfg); len(details) != 0 {
+		t.Fatalf("unchanged usage-stats must report nothing, got %v", details)
+	}
+}

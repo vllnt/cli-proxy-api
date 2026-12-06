@@ -36,6 +36,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/store"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/tui"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagestats"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -148,6 +149,8 @@ func run() (exitStatus int) {
 	var standalone bool
 	var managementBaseURL string
 	var localModel bool
+	var usageStatsImport string
+	var usageStatsImportUntil string
 
 	// Define command-line flags for different operation modes.
 	flag.BoolVar(&codexLogin, "codex-login", false, "Login to Codex using OAuth")
@@ -169,6 +172,8 @@ func run() (exitStatus int) {
 	flag.Func("discover-include", "Comma-separated interface names to scan during LAN discovery", appendCSV(&discoverInclude))
 	flag.Func("discover-exclude", "Comma-separated interface names to skip during LAN discovery", appendCSV(&discoverExclude))
 	flag.StringVar(&configPath, "config", DefaultConfigPath, "Configure File Path")
+	flag.StringVar(&usageStatsImport, "usage-stats-import", "", "Backfill usage stats from a JSONL file of raw usage events, then exit (requires -usage-stats-import-until)")
+	flag.StringVar(&usageStatsImportUntil, "usage-stats-import-until", "", "RFC3339 time, aligned to 5 minutes: the backfill replaces usage stats before it")
 	flag.StringVar(&vertexImport, "vertex-import", "", "Import Vertex service account key JSON file")
 	flag.StringVar(&vertexImportPrefix, "vertex-import-prefix", "", "Prefix for Vertex model namespacing (use with -vertex-import)")
 	flag.StringVar(&siwcBind, "siwc-bind", "", "Bind Sign in with ChatGPT (SIWC) credentials to a Codex credential file")
@@ -676,6 +681,10 @@ func run() (exitStatus int) {
 	githubauth.SetToken(cfg.GitHubToken)
 	managementasset.SetCurrentConfig(cfg)
 
+	if usageStatsImport != "" {
+		return runUsageStatsImport(cfg, usageStatsImport, usageStatsImportUntil)
+	}
+
 	// Create login options to be used in authentication flows.
 	options := &cmd.LoginOptions{
 		NoBrowser:    noBrowser,
@@ -1027,4 +1036,25 @@ func splitArgvFlag(arg string) (name, value string, hasValue bool) {
 	arg = strings.TrimPrefix(arg, "-")
 	name, value, hasValue = strings.Cut(arg, "=")
 	return name, value, hasValue
+}
+
+// runUsageStatsImport backfills the usage stats file and prints the JSON summary. It returns the exit code.
+func runUsageStatsImport(cfg *config.Config, path, until string) int {
+	untilTime, errUntil := time.Parse(time.RFC3339, strings.TrimSpace(until))
+	if errUntil != nil {
+		log.Errorf("usage-stats import: -usage-stats-import-until must be an RFC3339 time: %v", errUntil)
+		return 1
+	}
+	summary, errImport := usagestats.RunImport(cfg, path, untilTime)
+	if errImport != nil {
+		log.Errorf("usage-stats import failed: %v", errImport)
+		return 1
+	}
+	out, errEncode := summary.JSON()
+	if errEncode != nil {
+		log.Errorf("%v", errEncode)
+		return 1
+	}
+	fmt.Println(string(out))
+	return 0
 }
