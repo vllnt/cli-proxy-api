@@ -52,6 +52,30 @@ func TestEmbeddedCodexClientModelsCatalogIncludesGPT62AndKeepsOlderModels(t *tes
 		}
 	}
 
+	// Fork policy: gpt-6.1-sol stays the first listed Codex model (default preselection),
+	// even though upstream moved it below the gpt-6.2 models.
+	var priorities struct {
+		Models []struct {
+			Slug       string `json:"slug"`
+			Visibility string `json:"visibility"`
+			Priority   int    `json:"priority"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(GetCodexClientModelsJSON(), &priorities); err != nil {
+		t.Fatalf("decode embedded Codex client model catalog priorities: %v", err)
+	}
+	defaultPriority := -1
+	for _, model := range priorities.Models {
+		if model.Slug == "gpt-6.1-sol" {
+			defaultPriority = model.Priority
+		}
+	}
+	for _, model := range priorities.Models {
+		if model.Visibility == "list" && model.Slug != "gpt-6.1-sol" && model.Priority < defaultPriority {
+			t.Errorf("listed model %s (priority %d) sorts before gpt-6.1-sol (priority %d)", model.Slug, model.Priority, defaultPriority)
+		}
+	}
+
 	// The client catalog may add client-only levels (such as ultra), so check the required efforts are present.
 	for _, slug := range []string{"gpt-6.2-astra", "gpt-6.2-sol"} {
 		levels := make(map[string]bool)
