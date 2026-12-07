@@ -2145,6 +2145,15 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 			Thinking:            &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh"}},
 		},
 		{
+			ID:            "gpt-6.2-astra",
+			Object:        "model",
+			OwnedBy:       "openai",
+			Type:          "openai",
+			DisplayName:   "GPT 6.2 Astra",
+			ContextLength: 272000,
+			Thinking:      &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh", "max"}},
+		},
+		{
 			ID:            "custom-codex-model-test",
 			Object:        "model",
 			OwnedBy:       "test",
@@ -2204,11 +2213,14 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 	}
 
 	var gpt55 map[string]any
+	var gpt62Astra map[string]any
 	var custom map[string]any
 	for _, model := range resp.Models {
 		switch slug, _ := model["slug"].(string); slug {
 		case "gpt-5.5":
 			gpt55 = model
+		case "gpt-6.2-astra":
+			gpt62Astra = model
 		case "custom-codex-model-test":
 			custom = model
 		}
@@ -2226,8 +2238,28 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 		t.Fatalf("gpt-5.5 max_tokens = %v, want 64000", gpt55["max_tokens"])
 	}
 	serviceTiers, ok := gpt55["service_tiers"].([]any)
-	if !ok || len(serviceTiers) != 1 {
+	if !ok || !hasCodexServiceTier(serviceTiers, "priority") {
 		t.Fatalf("expected gpt-5.5 priority service tier, got %#v", gpt55["service_tiers"])
+	}
+	if gpt62Astra == nil {
+		t.Fatal("expected gpt-6.2-astra codex catalog entry")
+	}
+	astraServiceTiers, ok := gpt62Astra["service_tiers"].([]any)
+	if !ok || !hasCodexServiceTier(astraServiceTiers, "priority") {
+		t.Fatalf("expected gpt-6.2-astra priority service tier, got %#v", gpt62Astra["service_tiers"])
+	}
+	// The client catalog may add client-only levels (such as ultra), so check the required efforts are present.
+	astraEfforts := map[string]bool{}
+	rawAstraLevels, _ := gpt62Astra["supported_reasoning_levels"].([]any)
+	for _, rawLevel := range rawAstraLevels {
+		levelEntry, _ := rawLevel.(map[string]any)
+		effort, _ := levelEntry["effort"].(string)
+		astraEfforts[effort] = true
+	}
+	for _, effort := range []string{"low", "medium", "high", "xhigh", "max"} {
+		if !astraEfforts[effort] {
+			t.Fatalf("gpt-6.2-astra supported_reasoning_levels missing %q: %#v", effort, gpt62Astra["supported_reasoning_levels"])
+		}
 	}
 	if custom == nil {
 		t.Fatal("expected custom model codex catalog entry")
@@ -2590,6 +2622,19 @@ func assertCodexNullableCatalogField(t *testing.T, model map[string]any, key str
 	if value != nil {
 		t.Fatalf("%s = %#v, want null", key, value)
 	}
+}
+
+func hasCodexServiceTier(tiers []any, id string) bool {
+	for _, raw := range tiers {
+		tier, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if tierID, _ := tier["id"].(string); tierID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func assertCodexSupportedReasoningLevels(t *testing.T, model map[string]any, want []string) {

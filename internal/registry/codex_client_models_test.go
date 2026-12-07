@@ -27,6 +27,69 @@ func TestEmbeddedCodexClientModelsCatalogIsValid(t *testing.T) {
 	}
 }
 
+func TestEmbeddedCodexClientModelsCatalogIncludesGPT62AndKeepsOlderModels(t *testing.T) {
+	var payload struct {
+		Models []struct {
+			Slug string `json:"slug"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(GetCodexClientModelsJSON(), &payload); err != nil {
+		t.Fatalf("decode embedded Codex client model catalog: %v", err)
+	}
+	slugs := make(map[string]bool, len(payload.Models))
+	for _, model := range payload.Models {
+		slugs[model.Slug] = true
+	}
+	for _, slug := range []string{
+		"gpt-6.2-astra", "gpt-6.2-sol",
+		"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6-chat-thinking",
+		"gpt-6.1-sol", "gpt-6.1-terra",
+		"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
+		"gpt-5.5", "codex-auto-review",
+	} {
+		if !slugs[slug] {
+			t.Errorf("embedded Codex client catalog is missing %s", slug)
+		}
+	}
+
+	// Fork policy: gpt-6.1-sol stays the first listed Codex model (default preselection),
+	// even though upstream moved it below the gpt-6.2 models.
+	var priorities struct {
+		Models []struct {
+			Slug       string `json:"slug"`
+			Visibility string `json:"visibility"`
+			Priority   int    `json:"priority"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(GetCodexClientModelsJSON(), &priorities); err != nil {
+		t.Fatalf("decode embedded Codex client model catalog priorities: %v", err)
+	}
+	defaultPriority := -1
+	for _, model := range priorities.Models {
+		if model.Slug == "gpt-6.1-sol" {
+			defaultPriority = model.Priority
+		}
+	}
+	for _, model := range priorities.Models {
+		if model.Visibility == "list" && model.Slug != "gpt-6.1-sol" && model.Priority <= defaultPriority {
+			t.Errorf("listed model %s (priority %d) sorts before or ties gpt-6.1-sol (priority %d)", model.Slug, model.Priority, defaultPriority)
+		}
+	}
+
+	// The client catalog may add client-only levels (such as ultra), so check the required efforts are present.
+	for _, slug := range []string{"gpt-6.2-astra", "gpt-6.2-sol"} {
+		levels := make(map[string]bool)
+		for _, level := range CodexClientModelThinkingLevels(slug) {
+			levels[level] = true
+		}
+		for _, effort := range []string{"low", "medium", "high", "xhigh", "max"} {
+			if !levels[effort] {
+				t.Errorf("%s client catalog is missing reasoning effort %q (have %v)", slug, effort, CodexClientModelThinkingLevels(slug))
+			}
+		}
+	}
+}
+
 func TestValidateCodexClientModelsJSON(t *testing.T) {
 	validDefault := testCodexClientModel("gpt-5.5", 1)
 	validOther := testCodexClientModel("gpt-5.6-sol", 2)
