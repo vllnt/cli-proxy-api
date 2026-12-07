@@ -71,8 +71,8 @@ func TestEmbeddedCodexClientModelsCatalogIncludesGPT62AndKeepsOlderModels(t *tes
 		}
 	}
 	for _, model := range priorities.Models {
-		if model.Visibility == "list" && model.Slug != "gpt-6.1-sol" && model.Priority < defaultPriority {
-			t.Errorf("listed model %s (priority %d) sorts before gpt-6.1-sol (priority %d)", model.Slug, model.Priority, defaultPriority)
+		if model.Visibility == "list" && model.Slug != "gpt-6.1-sol" && model.Priority <= defaultPriority {
+			t.Errorf("listed model %s (priority %d) sorts before or ties gpt-6.1-sol (priority %d)", model.Slug, model.Priority, defaultPriority)
 		}
 	}
 
