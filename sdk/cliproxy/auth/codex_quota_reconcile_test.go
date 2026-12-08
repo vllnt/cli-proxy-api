@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -71,29 +73,46 @@ func newCodexReconcileAuth(id string) *Auth {
 	}
 }
 
+// newCodexReconcileManager builds a manager the way a (re)start does: config,
+// durable cooldown store, the registered credential, and the Codex executor.
+func newCodexReconcileManager(t *testing.T, cfg *config.Config, store CooldownStateStore, auth *Auth) (*Manager, *Auth) {
+	t.Helper()
+	ctx := context.Background()
+	m := NewManager(nil, nil, nil)
+	m.SetConfig(cfg)
+	if !m.SwapCooldownStateStore(ctx, store, false) {
+		t.Fatal("cooldown store setup failed")
+	}
+	a, errRegister := m.Register(ctx, auth)
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	m.RegisterExecutor(&codexReconcileExecutor{})
+	return m, a
+}
+
 // codexQuotaHoldFixture reproduces the production path: a Codex OAuth
 // credential receives an upstream 429 usage_limit_reached with a multi-day
 // reset, and the manager records the quota hold and persists it.
 func codexQuotaHoldFixture(t *testing.T, modelLevel bool) (*Manager, *Auth, *codexReconcileStore, *config.Config) {
+	return codexQuotaHoldFixtureRetry(t, modelLevel, codexWeeklyReset)
+}
+
+func codexQuotaHoldFixtureRetry(t *testing.T, modelLevel bool, retry time.Duration) (*Manager, *Auth, *codexReconcileStore, *config.Config) {
 	t.Helper()
 	ctx := context.Background()
 	cfg := &config.Config{AuthDir: t.TempDir()}
 	cfg.Codex.ModelLevelCooling = modelLevel
-	m := NewManager(nil, nil, nil)
-	m.SetConfig(cfg)
 	store := &codexReconcileStore{CooldownStateStore: NewFileCooldownStateStoreWithAuthDir(cfg.AuthDir, cfg.AuthDir)}
-	if !m.SwapCooldownStateStore(ctx, store, false) {
-		t.Fatal("cooldown store setup failed")
-	}
-	a, errRegister := m.Register(ctx, newCodexReconcileAuth(t.Name()))
-	if errRegister != nil {
-		t.Fatal(errRegister)
-	}
 	reg := registry.GetGlobalRegistry()
-	reg.RegisterClient(a.ID, "codex", []*registry.ModelInfo{{ID: codexReconcileModel}, {ID: codexOtherModel}})
-	t.Cleanup(func() { reg.UnregisterClient(a.ID) })
-	m.RegisterExecutor(&codexReconcileExecutor{})
-	retry := codexWeeklyReset
+	reg.RegisterClient(t.Name(), "codex", []*registry.ModelInfo{{ID: codexReconcileModel}, {ID: codexOtherModel}})
+	t.Cleanup(func() { reg.UnregisterClient(t.Name()) })
+	m, a := newCodexReconcileManager(t, cfg, store, newCodexReconcileAuth(t.Name()))
+	// Both models served traffic before the limit, so sibling model states
+	// exist and receive the credential-level propagation, as in production.
+	for _, model := range []string{codexReconcileModel, codexOtherModel} {
+		m.MarkResult(ctx, Result{AuthID: a.ID, Provider: "codex", Model: model, Success: true})
+	}
 	m.MarkResult(ctx, Result{
 		AuthID: a.ID, Provider: "codex", Model: codexReconcileModel, CredentialScope: !modelLevel, RetryAfter: &retry,
 		Error: &Error{HTTPStatus: http.StatusTooManyRequests, Code: "usage_limit_reached", Message: "The usage limit has been reached"},
@@ -130,43 +149,191 @@ func codexHoldActive(m *Manager, id string) bool {
 	return false
 }
 
+func codexWindow(used int, reset time.Time) string {
+	return `{"used_percent":` + strconv.Itoa(used) + `,"limit_window_seconds":18000,"reset_after_seconds":3600,"reset_at":` + strconv.FormatInt(reset.Unix(), 10) + `}`
+}
+
+// codexUsageJSON assembles a usage body from a raw base rate_limit object and
+// a raw additional_rate_limits value.
+func codexUsageJSON(base, additional string) string {
+	return `{"plan_type":"plus","rate_limit":` + base + `,"additional_rate_limits":` + additional + `}`
+}
+
+// codexRestart simulates a new process: a fresh model registration (a restart
+// starts with an empty registry) and a manager restored from the durable store.
+func codexRestart(t *testing.T, cfg *config.Config, store CooldownStateStore, id string) *Manager {
+	t.Helper()
+	reg := registry.GetGlobalRegistry()
+	reg.UnregisterClient(id)
+	reg.RegisterClient(id, "codex", []*registry.ModelInfo{{ID: codexReconcileModel}, {ID: codexOtherModel}})
+	m, _ := newCodexReconcileManager(t, cfg, store, newCodexReconcileAuth(id))
+	if errRestore := m.RestoreCooldownStates(context.Background()); errRestore != nil {
+		t.Fatal(errRestore)
+	}
+	return m
+}
+
 // TestCodexQuotaReconcileClearsHoldAfterReset is the production regression: a
 // reset redeemed upstream must let the operator's reconcile clear the local
-// hold in memory, in routing, and in the durable cooldown store.
+// hold in memory, in routing, and in the durable cooldown store. The hold is
+// restored from the store before reconcile, as after a gateway restart.
 func TestCodexQuotaReconcileClearsHoldAfterReset(t *testing.T) {
+	future := time.Now().Add(3 * time.Hour)
 	for _, modelLevel := range []bool{false, true} {
-		t.Run(map[bool]string{false: "credential level", true: "model level"}[modelLevel], func(t *testing.T) {
-			ctx := context.Background()
-			m, a, store, cfg := codexQuotaHoldFixture(t, modelLevel)
-			result, errReconcile := m.ReconcileQuotaByIndex(ctx, a.Index)
-			if errReconcile != nil {
-				t.Fatalf("reconcile failed: %v", errReconcile)
+		for name, secondary := range map[string]string{"secondary null": `,"secondary_window":null`, "secondary absent": ``} {
+			t.Run(map[bool]string{false: "credential level", true: "model level"}[modelLevel]+"/"+name, func(t *testing.T) {
+				ctx := context.Background()
+				_, a, store, cfg := codexQuotaHoldFixture(t, modelLevel)
+				m := codexRestart(t, cfg, store, a.ID)
+				if _, errExecute := m.Execute(ctx, []string{"codex"}, executor.Request{Model: codexReconcileModel}, executor.Options{}); errExecute == nil {
+					t.Fatal("restart lost the quota hold")
+				}
+				// Shape observed live after a reset: a future primary reset, no
+				// secondary window, and no additional limits.
+				body := codexUsageJSON(`{"allowed":true,"limit_reached":false,"primary_window":`+codexWindow(0, future)+secondary+`}`, `null`)
+				calls := codexServeUsage(m, http.StatusOK, body)
+				result, errReconcile := m.ReconcileQuotaByIndex(ctx, a.Index)
+				if errReconcile != nil {
+					t.Fatalf("reconcile failed: %v", errReconcile)
+				}
+				if *calls != 1 || result.Outcome != "reconciled" || result.RemainingQuotaBlocks != 0 {
+					t.Fatalf("calls=%d result=%+v", *calls, result)
+				}
+				if codexHoldActive(m, a.ID) {
+					t.Fatal("quota cooldown remains in memory")
+				}
+				for _, model := range []string{codexReconcileModel, codexOtherModel} {
+					if registry.GetGlobalRegistry().IsModelQuotaExceededForClient(a.ID, model) {
+						t.Fatalf("registry still projects the quota hold on %s", model)
+					}
+					if _, errExecute := m.Execute(ctx, []string{"codex"}, executor.Request{Model: model}, executor.Options{}); errExecute != nil {
+						t.Fatalf("%s not selectable after reconcile: %v", model, errExecute)
+					}
+				}
+				reloaded := codexRestart(t, cfg, store, a.ID)
+				if codexHoldActive(reloaded, a.ID) {
+					t.Fatal("restart resurrected the cleared quota hold")
+				}
+				if _, errExecute := reloaded.Execute(ctx, []string{"codex"}, executor.Request{Model: codexReconcileModel}, executor.Options{}); errExecute != nil {
+					t.Fatalf("not selectable after second restart: %v", errExecute)
+				}
+			})
+		}
+	}
+}
+
+// codexExpectReconcile reconciles against body and checks the outcome and
+// whether the held model is selectable afterwards.
+func codexExpectReconcile(t *testing.T, m *Manager, a *Auth, body, outcome string, selectable bool) {
+	t.Helper()
+	ctx := context.Background()
+	codexServeUsage(m, http.StatusOK, body)
+	result, errReconcile := m.ReconcileQuotaByIndex(ctx, a.Index)
+	if errReconcile != nil || result.Outcome != outcome {
+		t.Fatalf("result=%+v err=%v", result, errReconcile)
+	}
+	_, errExecute := m.Execute(ctx, []string{"codex"}, executor.Request{Model: codexReconcileModel}, executor.Options{})
+	if (errExecute == nil) != selectable {
+		t.Fatalf("selectable=%v want %v: %v", errExecute == nil, selectable, errExecute)
+	}
+}
+
+// A window whose reset_at has already passed describes an elapsed window, not
+// the current one, so its low percentage proves nothing.
+func TestCodexQuotaReconcileElapsedWindowKeepsHold(t *testing.T) {
+	past, future := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+	headroomLimit := func(name string, reset time.Time) string {
+		return `[{"limit_name":"` + name + `","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":` + codexWindow(0, reset) + `}}]`
+	}
+	for _, tc := range []struct {
+		name, body string
+		modelLevel bool
+	}{
+		{"credential level elapsed primary", codexUsageJSON(`{"allowed":true,"limit_reached":false,"primary_window":`+codexWindow(0, past)+`,"secondary_window":null}`, `null`), false},
+		{"model level elapsed secondary", codexUsageJSON(`{"allowed":true,"limit_reached":false,"primary_window":`+codexWindow(0, future)+`,"secondary_window":`+codexWindow(0, past)+`}`, `null`), true},
+		{"model level elapsed matching additional", codexUsageJSON(`{"allowed":true,"limit_reached":false,"primary_window":`+codexWindow(0, future)+`}`, headroomLimit("gpt-test-sol", past)), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, a, _, _ := codexQuotaHoldFixture(t, tc.modelLevel)
+			codexExpectReconcile(t, m, a, tc.body, "blocked", false)
+		})
+	}
+}
+
+// Additional limits guard every hold: an exhausted or unknown additional limit
+// blocks a credential-level clear, and a model-level clear needs its matching
+// limit to be absent or proven to have headroom.
+func TestCodexQuotaReconcileAdditionalLimitsGuardHolds(t *testing.T) {
+	future := time.Now().Add(time.Hour)
+	base := `{"allowed":true,"limit_reached":false,"primary_window":` + codexWindow(0, future) + `}`
+	exhausted := func(name string) string {
+		return `[{"limit_name":"` + name + `","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":` + codexWindow(100, future) + `}}]`
+	}
+	noWindows := `[{"limit_name":"gpt-test-sol","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":null,"secondary_window":null}}]`
+	healthy := `[{"limit_name":"gpt-test-sol","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":` + codexWindow(5, future) + `}}]`
+	for _, tc := range []struct {
+		name, additional, outcome string
+		modelLevel, selectable    bool
+	}{
+		{"credential level matching exhausted", exhausted("gpt-test-sol"), "blocked", false, false},
+		{"credential level unrelated exhausted", exhausted("other-family"), "blocked", false, false},
+		{"credential level unknown windows", noWindows, "blocked", false, false},
+		{"credential level healthy additional", healthy, "reconciled", false, true},
+		{"model level matching without windows", noWindows, "blocked", true, false},
+		{"model level matching healthy", healthy, "reconciled", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, a, _, _ := codexQuotaHoldFixture(t, tc.modelLevel)
+			codexExpectReconcile(t, m, a, codexUsageJSON(base, tc.additional), tc.outcome, tc.selectable)
+		})
+	}
+}
+
+// A transient capacity rejection recorded after a short quota hold owns the
+// model's retry deadline; quota headroom must not erase it in memory or on disk.
+func TestCodexQuotaReconcileKeepsCapacityCooldown(t *testing.T) {
+	ctx := context.Background()
+	m, a, store, cfg := codexQuotaHoldFixtureRetry(t, true, time.Minute)
+	capacity := 2 * time.Minute
+	m.MarkResult(ctx, Result{AuthID: a.ID, Provider: "codex", Model: codexReconcileModel, RetryAfter: &capacity,
+		Error: &Error{HTTPStatus: http.StatusTooManyRequests, Code: transientRateLimitErrorCode, Message: "selected model is at capacity"}})
+	codexExpectReconcile(t, m, a, codexHeadroomUsage, "blocked", false)
+	reloaded := codexRestart(t, cfg, store, a.ID)
+	if _, errExecute := reloaded.Execute(ctx, []string{"codex"}, executor.Request{Model: codexReconcileModel}, executor.Options{}); errExecute == nil {
+		t.Fatal("durable capacity cooldown was deleted")
+	}
+}
+
+// The file fence must cover every identity field the usage read sends: an
+// adopted-later account change makes the runtime observation stale.
+func TestCodexQuotaReconcileFencesAccountBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name, account string
+		stale         bool
+	}{
+		{"account changed on disk", "replacement-account", true},
+		{"account unchanged", "synthetic-account", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, a, _, _ := codexQuotaHoldFixture(t, false)
+			path := filepath.Join(t.TempDir(), "credential.json")
+			if errWrite := os.WriteFile(path, []byte(`{"type":"codex","access_token":"synthetic-codex-token","account_id":"`+tc.account+`"}`), 0600); errWrite != nil {
+				t.Fatal(errWrite)
 			}
-			if result.Outcome != "reconciled" || result.RemainingQuotaBlocks != 0 {
-				t.Fatalf("result=%+v", result)
+			m.mu.Lock()
+			delete(m.auths[a.ID].Attributes, AttributeRuntimeOnly)
+			m.auths[a.ID].Attributes[AttributePath] = path
+			m.mu.Unlock()
+			calls := codexServeUsage(m, http.StatusOK, codexHeadroomUsage)
+			result, errReconcile := m.ReconcileQuotaByIndex(context.Background(), a.Index)
+			if tc.stale {
+				if result != nil || !errors.Is(errReconcile, ErrQuotaObservationStale) || *calls != 0 || !codexHoldActive(m, a.ID) {
+					t.Fatalf("result=%+v err=%v calls=%d", result, errReconcile, *calls)
+				}
+				return
 			}
-			if codexHoldActive(m, a.ID) {
-				t.Fatal("quota cooldown remains in memory")
-			}
-			if registry.GetGlobalRegistry().IsModelQuotaExceededForClient(a.ID, codexReconcileModel) {
-				t.Fatal("registry still projects the quota hold")
-			}
-			if _, errExecute := m.Execute(ctx, []string{"codex"}, executor.Request{Model: codexReconcileModel}, executor.Options{}); errExecute != nil {
-				t.Fatalf("credential not selectable after reconcile: %v", errExecute)
-			}
-			reloaded := NewManager(nil, nil, nil)
-			reloaded.SetConfig(cfg)
-			if _, errRegister := reloaded.Register(ctx, newCodexReconcileAuth(a.ID)); errRegister != nil {
-				t.Fatal(errRegister)
-			}
-			if !reloaded.SwapCooldownStateStore(ctx, store, false) {
-				t.Fatal("reload store setup failed")
-			}
-			if errRestore := reloaded.RestoreCooldownStates(ctx); errRestore != nil {
-				t.Fatal(errRestore)
-			}
-			if codexHoldActive(reloaded, a.ID) {
-				t.Fatal("restart resurrected the cleared quota hold")
+			if errReconcile != nil || result.Outcome != "reconciled" || codexHoldActive(m, a.ID) {
+				t.Fatalf("result=%+v err=%v", result, errReconcile)
 			}
 		})
 	}
