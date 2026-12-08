@@ -1663,6 +1663,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 					state.Status = StatusError
 					state.UpdatedAt = now
 					prevModelRetryAfter := state.NextRetryAfter
+					prevModelLastError := state.LastError
 					prevModelForceUntil := state.forceCooldownUntil
 					prevModelQuota := cooldownFieldsOf(state.Quota)
 					prevModelQuotaSignals := maps.Clone(state.Quota.cooldownSignals)
@@ -1832,6 +1833,9 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 								BackoffLevel:    backoffLevel,
 								cooldownSignals: cooldownSignals,
 							})
+							if !result.CredentialScope && !disableCooling && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+								markCodexCapacityCooldown(state, prevModelLastError, prevModelRetryAfter, now)
+							}
 							// Non-credential own failures re-derive their independent layer
 							// below, so a stale shadow is dropped. A credential-scoped
 							// report must not erase an existing independent layer: it only

@@ -346,8 +346,9 @@ and proves nothing. A credential-level quota hold (the default after a
 (`codex.model-level-cooling: true`) clears when the base `rate_limit` and every
 additional entry whose `limit_name` matches the model have proven headroom.
 An entry without a `rate_limit` or without windows is unknown and keeps the
-hold. A model whose cooldown also comes from a later non-quota rejection (for
-example a transient capacity 429) keeps that cooldown. A body with duplicate
+hold. A model whose cooldown also comes from a non-quota rejection recorded
+before or after the quota limit (for example a transient capacity 429) keeps
+that cooldown, including after a restart. A body with duplicate
 keys, wrong field types, no base window, or a non-200 status is unusable and
 clears nothing (HTTP 502). An auth file whose `access_token` or `account_id` no
 longer matches the runtime credential makes the read stale (HTTP 409). Codex

@@ -10,6 +10,10 @@ import (
 
 const codexUsageURL = "https://chatgpt.com/backend-api/wham/usage"
 
+// codexCapacityCooldownKey marks, in a model's LastError metadata, a transient
+// capacity cooldown that a later model-local quota limit merged with.
+const codexCapacityCooldownKey = "capacity_cooldown_until"
+
 // codexRateLimit is one rate_limit object of the Codex usage read.
 type codexRateLimit struct {
 	allowed, limitReached bool
@@ -68,11 +72,37 @@ func (u codexQuotaUsage) observation() quotaObservation {
 }
 
 // codexModelHoldIsQuotaOnly reports whether a model's cooldown is explained by
-// its quota hold alone. A later transient capacity rejection, or any deadline
-// beyond the quota recovery, belongs to another cause that clearing the model
-// state would erase.
-func codexModelHoldIsQuotaOnly(state *ModelState) bool {
-	return !isTransientRateLimitResultError(state.LastError) && !state.NextRetryAfter.After(state.Quota.NextRecoverAt)
+// its quota hold alone. A transient capacity rejection recorded before or after
+// the quota limit, or any deadline beyond the quota recovery, belongs to
+// another cause that clearing the model state would erase.
+func codexModelHoldIsQuotaOnly(state *ModelState, now time.Time) bool {
+	return !isTransientRateLimitResultError(state.LastError) && !state.NextRetryAfter.After(state.Quota.NextRecoverAt) &&
+		!codexCapacityCooldownUntil(state.LastError).After(now)
+}
+
+// markCodexCapacityCooldown keeps a live transient capacity cooldown on record
+// when a model-local quota limit replaces the model's last error. LastError is
+// persisted with the cooldown, so the cause survives a restart.
+func markCodexCapacityCooldown(state *ModelState, prev *Error, prevRetryAfter, now time.Time) {
+	until := codexCapacityCooldownUntil(prev)
+	if isTransientRateLimitResultError(prev) && prevRetryAfter.After(until) {
+		until = prevRetryAfter
+	}
+	if state.LastError == nil || !until.After(now) {
+		return
+	}
+	if state.LastError.Metadata == nil {
+		state.LastError.Metadata = make(map[string]string, 1)
+	}
+	state.LastError.Metadata[codexCapacityCooldownKey] = until.UTC().Format(time.RFC3339Nano)
+}
+
+func codexCapacityCooldownUntil(err *Error) time.Time {
+	if err == nil {
+		return time.Time{}
+	}
+	until, _ := time.Parse(time.RFC3339Nano, err.Metadata[codexCapacityCooldownKey])
+	return until
 }
 
 func (u codexQuotaUsage) signals() map[string]string {

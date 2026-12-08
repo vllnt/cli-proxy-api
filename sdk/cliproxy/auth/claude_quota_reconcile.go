@@ -68,7 +68,7 @@ type claudeQuotaUsage map[string]claudeUsageWindow
 type quotaObservation struct {
 	signals        map[string]string
 	restored       func(q QuotaState, model string, now time.Time) bool
-	modelQuotaOnly func(state *ModelState) bool
+	modelQuotaOnly func(state *ModelState, now time.Time) bool
 }
 
 // ReconcileQuota performs a non-spending, fixed-origin usage read. Neither
@@ -519,7 +519,7 @@ func reconcileQuotaState(a *Auth, observation quotaObservation, now time.Time) (
 			models = append(models, model)
 		} else if !wrapped && state.Status != StatusDisabled && state.Quota.Exceeded && state.Quota.Reason == "quota" &&
 			!effectiveModelForceUntil(state).After(now) && statusCodeFromResult(state.LastError) == http.StatusTooManyRequests &&
-			observation.restored(state.Quota, model, now) && (observation.modelQuotaOnly == nil || observation.modelQuotaOnly(state)) {
+			observation.restored(state.Quota, model, now) && (observation.modelQuotaOnly == nil || observation.modelQuotaOnly(state, now)) {
 			resetModelState(state, now)
 			models = append(models, model)
 		}
