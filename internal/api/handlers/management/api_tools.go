@@ -158,6 +158,12 @@ func (h *Handler) APICall(c *gin.Context) {
 			method: method, url: urlStr, proxyURL: requestProxyURL, authIndex: authIndex,
 			auth: auth, headers: reqHeaders, data: body.Data,
 		})
+		// A write through a credential may change what its cached reads return (spending
+		// a reset credit changes the credit count and usage), so forget them. This runs even
+		// when the answer is an error: the upstream may have applied the write regardless.
+		if method != http.MethodGet && method != http.MethodHead && strings.TrimSpace(authIndex) != "" {
+			cache.forget(authIndex, parsedURL.Hostname())
+		}
 		if resp == nil {
 			c.JSON(status, gin.H{"error": msg})
 			return
@@ -182,13 +188,14 @@ func (h *Handler) APICall(c *gin.Context) {
 		if again, ok := cache.lookup(cacheKey, forceFresh); ok {
 			return flightResult{resp: again, ok: true}, nil
 		}
+		began := cache.begin()
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), defaultAPICallTimeout)
 		defer cancel()
 		resp, status, msg := h.executeAPICall(ctx, apiCallExec{
 			method: method, url: urlStr, proxyURL: requestProxyURL, authIndex: authIndex,
 			auth: auth, headers: reqHeaders, data: body.Data,
 		})
-		out, ok := cache.store(cacheKey, resp)
+		out, ok := cache.store(cacheKey, resp, began)
 		if !ok {
 			return flightResult{status: status, msg: msg}, nil
 		}
