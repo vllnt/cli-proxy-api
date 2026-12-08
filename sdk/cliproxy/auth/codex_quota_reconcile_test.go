@@ -138,7 +138,7 @@ func TestCodexQuotaReconcileClearsHoldAfterReset(t *testing.T) {
 		t.Run(map[bool]string{false: "credential level", true: "model level"}[modelLevel], func(t *testing.T) {
 			ctx := context.Background()
 			m, a, store, cfg := codexQuotaHoldFixture(t, modelLevel)
-			result, errReconcile := m.ReconcileClaudeQuotaByIndex(ctx, a.Index)
+			result, errReconcile := m.ReconcileQuotaByIndex(ctx, a.Index)
 			if errReconcile != nil {
 				t.Fatalf("reconcile failed: %v", errReconcile)
 			}
@@ -169,5 +169,213 @@ func TestCodexQuotaReconcileClearsHoldAfterReset(t *testing.T) {
 				t.Fatal("restart resurrected the cleared quota hold")
 			}
 		})
+	}
+}
+
+func codexServeUsage(m *Manager, status int, body string) *int {
+	calls := new(int)
+	m.SetRoundTripperProvider(quotaUsageTransport(func(*http.Request) (*http.Response, error) {
+		*calls++
+		response := quotaUsageResponse(body)
+		response.StatusCode = status
+		return response, nil
+	}))
+	return calls
+}
+
+func TestCodexQuotaReconcileKeepsUnprovenHolds(t *testing.T) {
+	exhaustedLimit := func(name string) string {
+		return `[{"limit_name":"` + name + `","metered_feature":"synthetic","rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":100,"reset_at":null}}}]`
+	}
+	for _, tc := range []struct {
+		name, body string
+		modelLevel bool
+		outcome    string
+		cleared    []string // models selectable afterwards
+	}{
+		{"limit reached", codexUsageBody(true, true, 0, 0, ""), true, "blocked", nil},
+		{"not allowed", codexUsageBody(false, false, 0, 0, ""), true, "blocked", nil},
+		{"primary window full", codexUsageBody(true, false, 100, 0, ""), true, "blocked", nil},
+		{"secondary window full", codexUsageBody(true, false, 0, 100, ""), false, "blocked", nil},
+		{"matching additional limit exhausted", codexUsageBody(true, false, 0, 0, exhaustedLimit("GPT_Test_Sol")), true, "blocked", nil},
+		{"unknown matching additional limit", codexUsageBody(true, false, 0, 0, `[{"limit_name":"gpt-test-sol","rate_limit":null}]`), true, "blocked", nil},
+		{"unrelated additional limit exhausted", codexUsageBody(true, false, 0, 0, exhaustedLimit("other-family")), true, "reconciled", []string{codexReconcileModel}},
+		// A credential-scoped 429 is a credential-level hold: base headroom
+		// alone proves it, including its propagated copy on the 429 model.
+		{"credential hold follows base headroom", codexUsageBody(true, false, 0, 0, exhaustedLimit("gpt-test-sol")), false, "reconciled", []string{codexReconcileModel, codexOtherModel}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			m, a, _, _ := codexQuotaHoldFixture(t, tc.modelLevel)
+			codexServeUsage(m, http.StatusOK, tc.body)
+			result, errReconcile := m.ReconcileQuotaByIndex(ctx, a.Index)
+			if errReconcile != nil || result.Outcome != tc.outcome {
+				t.Fatalf("result=%+v err=%v", result, errReconcile)
+			}
+			got, _ := m.GetByID(a.ID)
+			if got.QuotaReconcile.Status != tc.outcome || got.Quota.Signals["X-Codex-Usage-Source"] != "wham_usage" {
+				t.Fatalf("observation not recorded: %+v %v", got.QuotaReconcile, got.Quota.Signals)
+			}
+			for _, model := range []string{codexReconcileModel, codexOtherModel} {
+				want := false
+				for _, cleared := range tc.cleared {
+					want = want || cleared == model
+				}
+				if tc.modelLevel && model == codexOtherModel {
+					want = true // never held
+				}
+				_, errExecute := m.Execute(ctx, []string{"codex"}, executor.Request{Model: model}, executor.Options{})
+				if (errExecute == nil) != want {
+					t.Fatalf("model %s selectable=%v want %v: %v", model, errExecute == nil, want, errExecute)
+				}
+			}
+		})
+	}
+}
+
+func TestCodexQuotaReconcileProviderErrorsKeepHold(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"server error", codexHeadroomUsage, http.StatusInternalServerError},
+		{"unauthorized", codexHeadroomUsage, http.StatusUnauthorized},
+		{"redirect", codexHeadroomUsage, http.StatusFound},
+		{"not json", `<html>`, http.StatusOK},
+		{"missing rate limit", `{"plan_type":"plus"}`, http.StatusOK},
+		{"no windows", `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":null}}`, http.StatusOK},
+		{"string bool", `{"rate_limit":{"allowed":"true","limit_reached":false,"primary_window":{"used_percent":0}}}`, http.StatusOK},
+		{"string percent", `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":"0"}}}`, http.StatusOK},
+		{"negative percent", `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":-1}}}`, http.StatusOK},
+		{"string reset", `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"reset_at":"soon"}}}`, http.StatusOK},
+		{"duplicate flag", `{"rate_limit":{"allowed":true,"limit_reached":true,"limit_reached":false,"primary_window":{"used_percent":0}}}`, http.StatusOK},
+		{"duplicate window", `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":100},"primary_window":{"used_percent":0}}}`, http.StatusOK},
+		{"additional not array", `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0}},"additional_rate_limits":{}}`, http.StatusOK},
+		{"additional bad name", `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0}},"additional_rate_limits":[{"limit_name":7}]}`, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, a, _, _ := codexQuotaHoldFixture(t, false)
+			calls := codexServeUsage(m, tc.status, tc.body)
+			result, errReconcile := m.ReconcileQuotaByIndex(context.Background(), a.Index)
+			if result != nil || !errors.Is(errReconcile, ErrQuotaUsageUnavailable) || *calls != 1 {
+				t.Fatalf("result=%+v err=%v calls=%d", result, errReconcile, *calls)
+			}
+			got, _ := m.GetByID(a.ID)
+			if !codexHoldActive(m, a.ID) || got.QuotaReconcile.Status != "provider_error" {
+				t.Fatalf("failed read changed routing: %+v", got.QuotaReconcile)
+			}
+		})
+	}
+}
+
+func TestCodexQuotaReconcileRejectsStaleCredential(t *testing.T) {
+	m, a, _, _ := codexQuotaHoldFixture(t, false)
+	m.SetRoundTripperProvider(quotaUsageTransport(func(*http.Request) (*http.Response, error) {
+		updated, _ := m.GetByID(a.ID)
+		updated.Metadata["access_token"] = "replacement-codex-token"
+		if _, errUpdate := m.Update(context.Background(), updated); errUpdate != nil {
+			t.Fatal(errUpdate)
+		}
+		return quotaUsageResponse(codexHeadroomUsage), nil
+	}))
+	if result, errReconcile := m.ReconcileQuotaByIndex(context.Background(), a.Index); result != nil || !errors.Is(errReconcile, ErrQuotaObservationStale) {
+		t.Fatalf("result=%+v err=%v", result, errReconcile)
+	}
+	if !codexHoldActive(m, a.ID) {
+		t.Fatal("stale observation cleared the hold of a replaced credential")
+	}
+}
+
+func TestCodexQuotaReconcilePersistenceFailureIsPartial(t *testing.T) {
+	ctx := context.Background()
+	m, a, store, _ := codexQuotaHoldFixture(t, false)
+	store.fail = true
+	result, errReconcile := m.ReconcileQuotaByIndex(ctx, a.Index)
+	if result == nil || result.Outcome != "reconciled" || !errors.Is(errReconcile, ErrQuotaPersistence) {
+		t.Fatalf("result=%+v err=%v", result, errReconcile)
+	}
+	if codexHoldActive(m, a.ID) {
+		t.Fatal("runtime routing not applied before the failed write")
+	}
+	got, _ := m.GetByID(a.ID)
+	if !got.QuotaReconcile.PersistencePending || got.QuotaReconcile.Status != "persistence_failed" {
+		t.Fatalf("pending persistence hidden: %+v", got.QuotaReconcile)
+	}
+	records, errLoad := store.Load(ctx)
+	if errLoad != nil || len(records) == 0 {
+		t.Fatalf("durable hold should survive the failed write: %v %d", errLoad, len(records))
+	}
+	store.fail = false
+	if _, errRetry := m.ReconcileQuotaByIndex(ctx, a.Index); errRetry != nil {
+		t.Fatalf("persistence retry failed: %v", errRetry)
+	}
+	if got, _ = m.GetByID(a.ID); got.QuotaReconcile.PersistencePending {
+		t.Fatal("persistence retry left the pending flag set")
+	}
+}
+
+func TestCodexQuotaReconcilePreservesNonQuotaRestrictions(t *testing.T) {
+	ctx := context.Background()
+	m, a, _, _ := codexQuotaHoldFixture(t, true)
+	retry := time.Hour
+	m.MarkResult(ctx, Result{AuthID: a.ID, Provider: "codex", Model: codexOtherModel, RetryAfter: &retry,
+		Error: &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "independent capacity failure"}})
+	m.mu.Lock()
+	m.auths[a.ID].ModelStates[codexReconcileModel].forceCooldownSeeded = true
+	m.auths[a.ID].ModelStates[codexReconcileModel].forceCooldownUntil = time.Now().Add(time.Hour)
+	m.mu.Unlock()
+	codexServeUsage(m, http.StatusOK, codexHeadroomUsage)
+	result, errReconcile := m.ReconcileQuotaByIndex(ctx, a.Index)
+	if errReconcile != nil || result.Outcome != "blocked" {
+		t.Fatalf("result=%+v err=%v", result, errReconcile)
+	}
+	for _, model := range []string{codexReconcileModel, codexOtherModel} {
+		if _, errExecute := m.Execute(ctx, []string{"codex"}, executor.Request{Model: model}, executor.Options{}); errExecute == nil {
+			t.Fatalf("non-quota or forced restriction on %s was cleared", model)
+		}
+	}
+}
+
+func TestCodexQuotaReconcileEligibility(t *testing.T) {
+	siwc := newCodexReconcileAuth("siwc")
+	siwc.Attributes["use_siwc"] = "true"
+	siwc.Metadata["siwc"] = map[string]any{"access_token": "synthetic-siwc-token"}
+	apiKey := newCodexReconcileAuth("api-key")
+	apiKey.Attributes[AttributeAuthKind] = AuthKindAPIKey
+	for _, a := range []*Auth{siwc, apiKey} {
+		if quotaReconcileEligible(a) {
+			t.Fatalf("%s must not be reconcilable", a.ID)
+		}
+	}
+	if !quotaReconcileEligible(newCodexReconcileAuth("oauth")) {
+		t.Fatal("Codex OAuth credential must be reconcilable")
+	}
+}
+
+// TestCodexQuotaAutomaticRevalidation runs the refresh loop's quota job, the
+// same guarded read as the endpoint, so a held credential recovers unattended.
+func TestCodexQuotaAutomaticRevalidation(t *testing.T) {
+	m, a, _, _ := codexQuotaHoldFixture(t, false)
+	now := time.Now()
+	m.mu.Lock()
+	m.auths[a.ID].Metadata["refresh_token"] = "synthetic-refresh-token"
+	m.auths[a.ID].Quota.ObservedAt = now.Add(-time.Hour)
+	m.auths[a.ID].NextRefreshAfter = now.Add(2 * time.Hour)
+	m.mu.Unlock()
+	calls := codexServeUsage(m, http.StatusOK, codexHeadroomUsage)
+	loop := newAuthAutoRefreshLoop(m, time.Second, 1)
+	loop.handleDueAuth(context.Background(), now, a.ID)
+	var job *authRefreshJob
+	select {
+	case job = <-loop.jobs:
+	default:
+		t.Fatal("held Codex credential not queued for a usage read")
+	}
+	if !job.quotaReconcile {
+		t.Fatal("queued token refresh instead of quota read")
+	}
+	loop.runRefreshJob(context.Background(), job)
+	if *calls != 1 || codexHoldActive(m, a.ID) {
+		t.Fatalf("automatic read calls=%d did not restore routing", *calls)
 	}
 }

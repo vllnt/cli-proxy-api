@@ -316,7 +316,7 @@ func TestManagementQuotaReconcileRejectsCallerAuthority(t *testing.T) {
 				updated.Attributes[coreauth.AttributeAuthKind] = coreauth.AuthKindAPIKey
 			}
 			if kind == "other provider" {
-				updated.Provider = "codex"
+				updated.Provider = "gemini"
 			}
 			if _, errUpdate := m.Update(context.Background(), updated); errUpdate != nil {
 				t.Fatal(errUpdate)

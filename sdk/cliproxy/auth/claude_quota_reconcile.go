@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -27,11 +28,14 @@ const claudeQuotaReadTimeout = 30 * time.Second
 const claudeQuotaRevalidateInterval = 15 * time.Minute
 
 var (
-	ErrQuotaAuthNotFound      = errors.New("auth not found")
-	ErrClaudeQuotaUnsupported = errors.New("quota reconciliation requires an enabled Claude OAuth credential")
-	ErrQuotaObservationStale  = errors.New("credential changed during quota observation")
-	ErrQuotaUsageUnavailable  = errors.New("provider quota usage unavailable")
-	ErrQuotaPersistence       = errors.New("routing updated; persistence retry required")
+	ErrQuotaAuthNotFound     = errors.New("auth not found")
+	ErrQuotaUnsupported      = errors.New("quota reconciliation requires an enabled Claude or Codex OAuth credential")
+	ErrQuotaObservationStale = errors.New("credential changed during quota observation")
+	ErrQuotaUsageUnavailable = errors.New("provider quota usage unavailable")
+	ErrQuotaPersistence      = errors.New("routing updated; persistence retry required")
+
+	// Deprecated: use ErrQuotaUnsupported.
+	ErrClaudeQuotaUnsupported = ErrQuotaUnsupported
 )
 
 // QuotaReconcileState separates the last provider read from a status snapshot.
@@ -57,15 +61,33 @@ type claudeUsageWindow struct {
 }
 type claudeQuotaUsage map[string]claudeUsageWindow
 
-// ReconcileClaudeQuota performs a non-spending, fixed-origin usage read. Neither
-// token renewal nor a successful read is treated as an inference success.
-func (m *Manager) ReconcileClaudeQuota(ctx context.Context, id string) (*QuotaReconcileResult, error) {
-	return m.reconcileClaudeQuota(ctx, id, 0)
+// quotaObservation is one fresh provider usage read. restored reports whether
+// it proves headroom for a quota hold: model is empty for a credential-level
+// hold. signals replace the stored observation snapshot.
+type quotaObservation struct {
+	signals  map[string]string
+	restored func(q QuotaState, model string, now time.Time) bool
 }
 
-// ReconcileClaudeQuotaByIndex binds the management target to its registration
-// before any provider read, including replacement between lookup and dispatch.
+// ReconcileQuota performs a non-spending, fixed-origin usage read. Neither
+// token renewal nor a successful read is treated as an inference success.
+func (m *Manager) ReconcileQuota(ctx context.Context, id string) (*QuotaReconcileResult, error) {
+	return m.reconcileQuota(ctx, id, 0)
+}
+
+// Deprecated: use ReconcileQuota, which also supports Codex.
+func (m *Manager) ReconcileClaudeQuota(ctx context.Context, id string) (*QuotaReconcileResult, error) {
+	return m.ReconcileQuota(ctx, id)
+}
+
+// Deprecated: use ReconcileQuotaByIndex, which also supports Codex.
 func (m *Manager) ReconcileClaudeQuotaByIndex(ctx context.Context, index string) (*QuotaReconcileResult, error) {
+	return m.ReconcileQuotaByIndex(ctx, index)
+}
+
+// ReconcileQuotaByIndex binds the management target to its registration
+// before any provider read, including replacement between lookup and dispatch.
+func (m *Manager) ReconcileQuotaByIndex(ctx context.Context, index string) (*QuotaReconcileResult, error) {
 	m.mu.RLock()
 	var id string
 	var epoch uint64
@@ -79,16 +101,25 @@ func (m *Manager) ReconcileClaudeQuotaByIndex(ctx context.Context, index string)
 	if id == "" {
 		return nil, ErrQuotaAuthNotFound
 	}
-	return m.reconcileClaudeQuota(ctx, id, epoch)
+	return m.reconcileQuota(ctx, id, epoch)
 }
 
-func claudeQuotaEligible(a *Auth) bool {
-	return a != nil && strings.EqualFold(a.Provider, "claude") && a.AuthKind() == AuthKindOAuth &&
-		!a.Disabled && a.Status != StatusDisabled && !hasUnauthorizedAuthFailure(a) &&
+// quotaReconcileEligible lists credentials whose provider exposes a usage read.
+// Codex SIWC credentials are excluded: their token and account binding differ
+// from the outer credential that the file fence verifies.
+func quotaReconcileEligible(a *Auth) bool {
+	if a == nil {
+		return false
+	}
+	provider := strings.ToLower(strings.TrimSpace(a.Provider))
+	if provider != "claude" && (provider != "codex" || IsCodexUseSIWC(a)) {
+		return false
+	}
+	return a.AuthKind() == AuthKindOAuth && !a.Disabled && a.Status != StatusDisabled && !hasUnauthorizedAuthFailure(a) &&
 		!a.RequiresSignIn && a.RejectedAccessToken == "" && authAccessToken(a) != ""
 }
 
-func (m *Manager) reconcileClaudeQuota(ctx context.Context, id string, epoch uint64) (*QuotaReconcileResult, error) {
+func (m *Manager) reconcileQuota(ctx context.Context, id string, epoch uint64) (*QuotaReconcileResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -98,8 +129,8 @@ func (m *Manager) reconcileClaudeQuota(ctx context.Context, id string, epoch uin
 	if !ok {
 		return nil, ErrQuotaObservationStale
 	}
-	if m.HomeEnabled() || !claudeQuotaEligible(base) {
-		return nil, ErrClaudeQuotaUnsupported
+	if m.HomeEnabled() || !quotaReconcileEligible(base) {
+		return nil, ErrQuotaUnsupported
 	}
 	if epoch != 0 && base.RegistrationEpoch != epoch {
 		return nil, ErrQuotaObservationStale
@@ -108,7 +139,7 @@ func (m *Manager) reconcileClaudeQuota(ctx context.Context, id string, epoch uin
 	if errFile != nil {
 		return nil, ErrQuotaObservationStale
 	}
-	usage, errRead := m.readClaudeQuotaUsage(ctx, base)
+	observation, errRead := m.readQuotaObservation(ctx, base)
 	now := time.Now()
 	// Serialize commit with failures, disablement, removal and replacement. The
 	// provider read holds no manager or credential mutation lock.
@@ -126,7 +157,7 @@ func (m *Manager) reconcileClaudeQuota(ctx context.Context, id string, epoch uin
 	m.mu.Lock()
 	current := m.auths[id]
 	if current == nil || current.Generation != base.Generation || current.RegistrationEpoch != base.RegistrationEpoch ||
-		current.CredentialVersion != base.CredentialVersion || CredentialsChanged(current, base) || !claudeQuotaEligible(current) {
+		current.CredentialVersion != base.CredentialVersion || CredentialsChanged(current, base) || !quotaReconcileEligible(current) {
 		m.mu.Unlock()
 		return nil, ErrQuotaObservationStale
 	}
@@ -140,7 +171,7 @@ func (m *Manager) reconcileClaudeQuota(ctx context.Context, id string, epoch uin
 		m.queueRefreshReschedule(id)
 		return nil, errRead
 	}
-	models, changed := reconcileClaudeQuotaState(current, usage, now)
+	models, changed := reconcileQuotaState(current, observation, now)
 	remaining := claudeQuotaBlockCount(current, now)
 	outcome := "unchanged"
 	if changed {
@@ -222,14 +253,42 @@ func (m *Manager) claudeQuotaFileFence(a *Auth) (string, string, error) {
 	return path, canonicalAuthFileDigest(data), nil
 }
 
-func (m *Manager) readClaudeQuotaUsage(ctx context.Context, a *Auth) (claudeQuotaUsage, error) {
-	req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, claudeUsageURL, nil)
+func (m *Manager) readQuotaObservation(ctx context.Context, a *Auth) (quotaObservation, error) {
+	header := http.Header{"Authorization": {"Bearer " + authAccessToken(a)}, "Accept": {"application/json"}}
+	if strings.EqualFold(strings.TrimSpace(a.Provider), "codex") {
+		if accountID := authMetadataString(a, "account_id"); accountID != "" {
+			header.Set("Chatgpt-Account-Id", accountID)
+		}
+		body, errRead := m.readQuotaUsage(ctx, a, codexUsageURL, header)
+		if errRead != nil {
+			return quotaObservation{}, errRead
+		}
+		usage, errParse := parseCodexQuotaUsage(body)
+		if errParse != nil {
+			return quotaObservation{}, errParse
+		}
+		return usage.observation(), nil
+	}
+	header.Set("Anthropic-Beta", "oauth-2025-04-20")
+	body, errRead := m.readQuotaUsage(ctx, a, claudeUsageURL, header)
+	if errRead != nil {
+		return quotaObservation{}, errRead
+	}
+	usage, errParse := parseClaudeQuotaUsage(body)
+	if errParse != nil {
+		return quotaObservation{}, errParse
+	}
+	return claudeObservation(usage), nil
+}
+
+// readQuotaUsage performs the bounded, non-redirecting GET shared by provider
+// usage reads, using the credential's own proxy and transport selection.
+func (m *Manager) readQuotaUsage(ctx context.Context, a *Auth, url string, header http.Header) ([]byte, error) {
+	req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if errReq != nil {
 		return nil, ErrQuotaUsageUnavailable
 	}
-	req.Header.Set("Authorization", "Bearer "+authAccessToken(a))
-	req.Header.Set("Anthropic-Beta", "oauth-2025-04-20")
-	req.Header.Set("Accept", "application/json")
+	req.Header = header
 	proxyURL := strings.TrimSpace(a.ProxyURL)
 	if proxyURL == "" {
 		cfg, _ := m.runtimeConfig.Load().(*config.Config)
@@ -278,7 +337,7 @@ func (m *Manager) readClaudeQuotaUsage(ctx context.Context, a *Auth) (claudeQuot
 	if errBody != nil || len(body) > maxUsageBody {
 		return nil, ErrQuotaUsageUnavailable
 	}
-	return parseClaudeQuotaUsage(body)
+	return body, nil
 }
 
 func parseClaudeQuotaUsage(body []byte) (claudeQuotaUsage, error) {
@@ -404,10 +463,23 @@ func claudeUsageSignals(usage claudeQuotaUsage) map[string]string {
 	return signals
 }
 
+func claudeObservation(usage claudeQuotaUsage) quotaObservation {
+	return quotaObservation{
+		signals: claudeUsageSignals(usage),
+		restored: func(q QuotaState, model string, now time.Time) bool {
+			return claudeQuotaProvenRestored(q, usage, model, now)
+		},
+	}
+}
+
 func reconcileClaudeQuotaState(a *Auth, usage claudeQuotaUsage, now time.Time) ([]string, bool) {
+	return reconcileQuotaState(a, claudeObservation(usage), now)
+}
+
+func reconcileQuotaState(a *Auth, observation quotaObservation, now time.Time) ([]string, bool) {
 	models := make([]string, 0)
 	credentialCleared := a.Quota.Exceeded && a.Quota.Reason == "credential_quota" &&
-		!effectiveCredQuotaForceUntil(a).After(now) && claudeQuotaProvenRestored(a.Quota, usage, "", now)
+		!effectiveCredQuotaForceUntil(a).After(now) && observation.restored(a.Quota, "", now)
 	if credentialCleared {
 		applyCooldownFields(&a.Quota, QuotaState{})
 		a.credQuotaForceUntil = time.Time{}
@@ -440,17 +512,17 @@ func reconcileClaudeQuotaState(a *Auth, usage claudeQuotaUsage, now time.Time) (
 			models = append(models, model)
 		} else if !wrapped && state.Status != StatusDisabled && state.Quota.Exceeded && state.Quota.Reason == "quota" &&
 			!effectiveModelForceUntil(state).After(now) && statusCodeFromResult(state.LastError) == http.StatusTooManyRequests &&
-			claudeQuotaProvenRestored(state.Quota, usage, model, now) {
+			observation.restored(state.Quota, model, now) {
 			resetModelState(state, now)
 			models = append(models, model)
 		}
 		// Observations are snapshots of this read, never a merge with a prior
 		// rejected/100% signal. This does not erase independent cooldown proof.
 		state.Quota.ObservedAt = now
-		state.Quota.Signals = claudeUsageSignals(usage)
+		state.Quota.Signals = maps.Clone(observation.signals)
 	}
 	a.Quota.ObservedAt = now
-	a.Quota.Signals = claudeUsageSignals(usage)
+	a.Quota.Signals = maps.Clone(observation.signals)
 	if credentialCleared || len(models) > 0 {
 		if a.Quota.Reason == "quota" && len(a.ModelStates) > 0 {
 			applyCooldownFields(&a.Quota, QuotaState{})
@@ -479,8 +551,10 @@ func claudeQuotaBlockCount(a *Auth, now time.Time) int {
 	return count
 }
 
+// claudeQuotaRevalidateAt schedules the periodic non-spending usage read for
+// every reconcilable provider (Claude and Codex), not only Claude.
 func (m *Manager) claudeQuotaRevalidateAt(a *Auth, now time.Time) (time.Time, bool) {
-	if m.HomeEnabled() || !claudeQuotaEligible(a) || !a.HasValidAccessToken(now) || (!a.QuotaReconcile.PersistencePending && claudeQuotaBlockCount(a, now) == 0) {
+	if m.HomeEnabled() || !quotaReconcileEligible(a) || !a.HasValidAccessToken(now) || (!a.QuotaReconcile.PersistencePending && claudeQuotaBlockCount(a, now) == 0) {
 		return time.Time{}, false
 	}
 	if !a.QuotaReconcile.NextCheckAt.IsZero() {

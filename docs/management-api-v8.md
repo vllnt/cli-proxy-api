@@ -133,7 +133,7 @@ retain the corresponding business operation's fields.
 | `/server/latest-version` | GET | Get latest release information. |
 | `/requests/api-call` | POST | Make an authenticated upstream call. |
 | `/routing/cooldown/reset` | POST | Clear credential cooldown. |
-| `/routing/quota/reconcile` | POST | Re-read Claude OAuth usage and selectively reconcile proven restored quota. |
+| `/routing/quota/reconcile` | POST | Re-read Claude or Codex OAuth usage and selectively reconcile proven restored quota. |
 | `/routing/model-definitions/<channel>` | GET | Get model definitions. |
 | `/observability/logs` | GET, DELETE | Read or clear application logs. |
 | `/observability/logs/errors` | GET | List error-log files. |
@@ -313,12 +313,17 @@ accepts legacy, new, or mixed layouts, normalizing v8 documents on save.
 Plugin OAuth uses the shared v8 login endpoint. Other plugin-defined HTTP
 extensions retain their declared `/v0/management` routes.
 
-### Claude OAuth quota reconciliation
+### Claude and Codex OAuth quota reconciliation
 
 `POST /v8/management/routing/quota/reconcile` accepts exactly
 `{"auth_index":"<runtime-index>"}` under the usual management authentication.
-It makes one non-spending `GET https://api.anthropic.com/api/oauth/usage` using
-the stored OAuth token. It never redeems a grant, renews a token, or runs inference.
+It makes one non-spending usage read using the stored OAuth token:
+`GET https://api.anthropic.com/api/oauth/usage` for Claude, and
+`GET https://chatgpt.com/backend-api/wham/usage` (with `Chatgpt-Account-Id` from
+the stored `account_id`) for Codex. The auth manager makes this read itself; it
+never reuses a cached `/v8/management/requests/api-call` response, so a read
+after an upstream reset sees the reset. It never redeems a grant or reset
+credit, renews a token, or runs inference.
 Caller-supplied URLs, headers, proxy settings, and usage values are rejected.
 Redirects are refused. This control-plane read has a 30-second deadline so a
 stalled provider cannot hold the shared OAuth refresh workers indefinitely;
@@ -330,6 +335,17 @@ and any applicable exhausted window retain the restriction. An unrelated null
 window remains unknown: for example, fresh weekly headroom can clear a stored
 weekly-only block even if the short window is null, but it cannot clear a stored
 short-window block.
+
+For Codex, a credential-level quota hold (the default after a
+`usage_limit_reached` 429) clears only when the base `rate_limit` reports
+`allowed:true`, `limit_reached:false`, and every present window
+`used_percent` below 100. A model-scoped hold (`codex.model-level-cooling: true`)
+additionally requires that no `additional_rate_limits[]` entry whose
+`limit_name` matches the model is exhausted; an entry with no `rate_limit` is
+treated as exhausted. A body with duplicate keys, wrong field types, no base
+window, or a non-200 status is unusable and clears nothing (HTTP 502). Codex
+credentials that route through SIWC are not supported (HTTP 400).
+
 Independent model errors, disabled credentials/models, and active forced
 cooldowns remain. Token, registration, file, or routing changes during the read
 make its result stale and prevent application.
@@ -343,8 +359,8 @@ repairs persistence without spending or redeeming again. A stale read returns
 409 with `runtime_applied:false`. Unsupported credentials return 400, missing
 indexes 404, and unavailable/malformed usage 502.
 
-The existing refresh loop also checks locally quota-blocked enabled Claude OAuth
-credentials every 15 minutes, including a retry floor after stale/error attempts.
+The existing refresh loop also checks locally quota-blocked enabled Claude and
+Codex OAuth credentials every 15 minutes, including a retry floor after stale/error attempts.
 It uses the same guarded operation and leaves token-renewal scheduling intact.
 A pending persistence failure remains eligible for retry after routing recovers.
 Home-managed, disabled, invalid-token, and signed-out credentials are excluded.
