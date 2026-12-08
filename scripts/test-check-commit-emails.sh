@@ -17,6 +17,7 @@ chmod +x "$REPO/scripts/check-commit-emails.sh"
 git -C "$REPO" init -q
 git -C "$REPO" config user.email "123+tester@users.noreply.github.com"
 git -C "$REPO" config user.name tester
+git -C "$REPO" config commit.gpgsign false
 
 failures=0
 LAST_OUTPUT=""
@@ -169,6 +170,36 @@ run "invalid range exits 2" 2 --range "this-is-not-a-rev-xyz"
 # 12. Full history still fails (dirty commits exist).
 run "full history with dirt fails" 1 --all
 expect "full history fail line" "FAIL commit metadata"
+
+# 13. PRIVACY_EXCLUDE_REV skips commits reachable from the excluded revision
+# (upstream history merged into a fork) but still checks fork commits.
+branch="$(git -C "$REPO" rev-parse --abbrev-ref HEAD)"
+sync_base="$(git -C "$REPO" rev-parse HEAD)"
+git -C "$REPO" switch -q -c upstream-sim
+printf 'u\n' > "$REPO/up.md"
+git -C "$REPO" add up.md
+(cd "$REPO" && GIT_AUTHOR_EMAIL="$ICLOUD_ADDR" GIT_AUTHOR_NAME=someone git commit -q -m "upstream change")
+upstream_sha="$(git -C "$REPO" rev-parse --short HEAD)"
+upstream_tip="$(git -C "$REPO" rev-parse HEAD)"
+git -C "$REPO" switch -q "$branch"
+commit "fork change"
+(cd "$REPO" && git merge -q --no-ff -m "sync with upstream" upstream-sim)
+sync_range="$sync_base..HEAD"
+run "upstream commit with personal email fails without exclusion" 1 --range "$sync_range"
+expect "upstream commit reported without exclusion" "$upstream_sha"
+run "excluded upstream commit is skipped" 0 --range "$sync_range" PRIVACY_EXCLUDE_REV="$upstream_tip"
+expect "only fork commit and merge remain" "2 commit\(s\) in range"
+run "empty exclusion is a no-op" 1 --range "$sync_range" PRIVACY_EXCLUDE_REV=
+commit "fork commit with a bad email" GIT_AUTHOR_EMAIL="$ICLOUD_ADDR" GIT_AUTHOR_NAME=someone
+fork_bad_sha="$(git -C "$REPO" rev-parse --short HEAD)"
+run "fork commit with personal email still fails when upstream is excluded" 1 \
+  --range "$sync_range" PRIVACY_EXCLUDE_REV="$upstream_tip"
+expect "reports the fork commit" "$fork_bad_sha"
+if grep -qF -- "$upstream_sha" <<< "$LAST_OUTPUT"; then
+  printf 'FAIL excluded upstream commit was reported\n%s\n' "$LAST_OUTPUT" >&2
+  failures=$((failures + 1))
+fi
+run "exclusion that is not a commit exits 2" 2 --range "$sync_range" PRIVACY_EXCLUDE_REV=this-is-not-a-rev-xyz
 
 if [[ "$failures" -ne 0 ]]; then
   echo "FAILED $failures test(s)" >&2
