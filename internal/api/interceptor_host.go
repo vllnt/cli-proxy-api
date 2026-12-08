@@ -25,6 +25,10 @@ type delegatedInterceptorHost struct {
 	pluginHost *pluginhost.Host
 }
 
+func (h *delegatedInterceptorHost) HomeLocalExecutorFence() func() bool {
+	return h.pluginHost.HomeLocalExecutorFence()
+}
+
 var (
 	_ handlers.PluginInterceptorHost = (*delegatedInterceptorHost)(nil)
 	_ handlers.PluginExecutorHost    = (*delegatedInterceptorHost)(nil)
@@ -218,6 +222,64 @@ func (h *delegatedInterceptorHost) ObserveWebSocketResponseEventExcept(ctx conte
 	h.pluginHost.ObserveWebSocketResponseEventExcept(ctx, event, skipPluginID)
 }
 
+// HasCompactionProviders delegates detection to the internal plugin host.
+func (h *delegatedInterceptorHost) HasCompactionProviders() bool {
+	return h.pluginHost != nil && h.pluginHost.HasCompactionProviders()
+}
+
+// HasCompactionProvidersExcept delegates skip-aware detection to the internal plugin host.
+func (h *delegatedInterceptorHost) HasCompactionProvidersExcept(skipPluginID string) bool {
+	return h.pluginHost != nil && h.pluginHost.HasCompactionProvidersExcept(skipPluginID)
+}
+
+// Compact delegates compaction summary takeover to the internal plugin host.
+func (h *delegatedInterceptorHost) Compact(ctx context.Context, req pluginapi.CompactionRequest) (pluginapi.CompactionResponse, bool) {
+	if h.pluginHost == nil {
+		return pluginapi.CompactionResponse{}, false
+	}
+	return h.pluginHost.Compact(ctx, req)
+}
+
+// CompactExcept delegates skip-aware compaction takeover to the internal plugin host.
+func (h *delegatedInterceptorHost) CompactExcept(ctx context.Context, req pluginapi.CompactionRequest, skipPluginID string) (pluginapi.CompactionResponse, bool) {
+	if h.pluginHost == nil {
+		return pluginapi.CompactionResponse{}, false
+	}
+	return h.pluginHost.CompactExcept(ctx, req, skipPluginID)
+}
+
+// SealCompaction delegates compaction sealing to the internal plugin host.
+func (h *delegatedInterceptorHost) SealCompaction(ctx context.Context, req pluginapi.CompactionSealRequest) (pluginapi.CompactionSealResponse, bool) {
+	if h.pluginHost == nil {
+		return pluginapi.CompactionSealResponse{}, false
+	}
+	return h.pluginHost.SealCompaction(ctx, req)
+}
+
+// SealCompactionExcept delegates skip-aware compaction sealing to the internal plugin host.
+func (h *delegatedInterceptorHost) SealCompactionExcept(ctx context.Context, req pluginapi.CompactionSealRequest, skipPluginID string) (pluginapi.CompactionSealResponse, bool) {
+	if h.pluginHost == nil {
+		return pluginapi.CompactionSealResponse{}, false
+	}
+	return h.pluginHost.SealCompactionExcept(ctx, req, skipPluginID)
+}
+
+// ExpandCompaction delegates compaction replay expansion to the internal plugin host.
+func (h *delegatedInterceptorHost) ExpandCompaction(ctx context.Context, req pluginapi.CompactionExpandRequest) (pluginapi.CompactionExpandResponse, bool) {
+	if h.pluginHost == nil {
+		return pluginapi.CompactionExpandResponse{}, false
+	}
+	return h.pluginHost.ExpandCompaction(ctx, req)
+}
+
+// ExpandCompactionExcept delegates skip-aware compaction replay expansion to the internal plugin host.
+func (h *delegatedInterceptorHost) ExpandCompactionExcept(ctx context.Context, req pluginapi.CompactionExpandRequest, skipPluginID string) (pluginapi.CompactionExpandResponse, bool) {
+	if h.pluginHost == nil {
+		return pluginapi.CompactionExpandResponse{}, false
+	}
+	return h.pluginHost.ExpandCompactionExcept(ctx, req, skipPluginID)
+}
+
 // ExecutePluginExecutor delegates direct plugin-executor dispatch to the
 // internal plugin host so a model route targeting a plugin executor still
 // works when the interceptor host is replaced. Without this, pluginExecutorHost
@@ -229,12 +291,30 @@ func (h *delegatedInterceptorHost) ExecutePluginExecutor(ctx context.Context, pl
 	return h.pluginHost.ExecutePluginExecutor(ctx, pluginID, req, opts)
 }
 
+// ExecutePluginExecutorWithAttribution delegates direct plugin-executor
+// dispatch and returns optional plugin usage attribution.
+func (h *delegatedInterceptorHost) ExecutePluginExecutorWithAttribution(ctx context.Context, pluginID string, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, *pluginapi.UsageAttribution, error) {
+	if h.pluginHost == nil {
+		return coreexecutor.Response{}, nil, fmt.Errorf("plugin executor host is unavailable")
+	}
+	return h.pluginHost.ExecutePluginExecutorWithAttribution(ctx, pluginID, req, opts)
+}
+
 // ExecutePluginExecutorStream delegates streaming plugin-executor dispatch.
 func (h *delegatedInterceptorHost) ExecutePluginExecutorStream(ctx context.Context, pluginID string, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
 	if h.pluginHost == nil {
 		return nil, fmt.Errorf("plugin executor host is unavailable")
 	}
 	return h.pluginHost.ExecutePluginExecutorStream(ctx, pluginID, req, opts)
+}
+
+// ExecutePluginExecutorStreamWithAttribution delegates streaming plugin-executor
+// dispatch and returns optional plugin usage attribution.
+func (h *delegatedInterceptorHost) ExecutePluginExecutorStreamWithAttribution(ctx context.Context, pluginID string, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, *pluginapi.UsageAttribution, error) {
+	if h.pluginHost == nil {
+		return nil, nil, fmt.Errorf("plugin executor host is unavailable")
+	}
+	return h.pluginHost.ExecutePluginExecutorStreamWithAttribution(ctx, pluginID, req, opts)
 }
 
 // CountPluginExecutor delegates token counting to the internal plugin host.

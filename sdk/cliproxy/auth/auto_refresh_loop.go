@@ -108,14 +108,17 @@ func (l *authAutoRefreshLoop) worker(ctx context.Context) {
 
 func (l *authAutoRefreshLoop) runRefreshJob(ctx context.Context, job *authRefreshJob) {
 	defer l.manager.finishRefreshJob(job, time.Time{}, false)
-	if !l.manager.beginRefreshJob(ctx, job) {
+	release, ok := l.manager.beginAutoRefreshJob(ctx, job)
+	if !ok {
 		return
 	}
+	defer release()
 	if job.quotaReconcile {
 		_, _ = l.manager.reconcileClaudeQuota(ctx, job.id, job.registrationEpoch)
-	} else {
-		_, _ = l.manager.refreshAuthForRequestAtEpoch(ctx, job.id, "", job.registrationEpoch)
+		return
 	}
+	refreshCtx := withAutoRefreshPersistDone(withBackgroundRefresh(ctx), release)
+	_, _ = l.manager.refreshAuthForRequestAtEpoch(refreshCtx, job.id, "", job.registrationEpoch)
 }
 
 func (l *authAutoRefreshLoop) releaseQueuedJobs() {
@@ -299,6 +302,13 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 	}
 
 	if !shouldRefresh {
+		if !next.After(now) {
+			delay := l.interval
+			if delay <= 0 {
+				delay = refreshCheckInterval
+			}
+			next = now.Add(delay)
+		}
 		l.upsert(authID, next)
 		return
 	}
@@ -407,7 +417,7 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 // nextRefreshCheckAt excludes local Codex credentials that cannot renew before
 // evaluating generic expiry-based scheduling. Home can renew without a local RT.
 func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
-	if m.codexAutoRefreshUnavailable(auth, now) {
+	if m.codexAutoRefreshUnavailable(auth, now) || m.shouldSkipAntigravityTOSRefresh(auth) || m.antigravityRefreshPolicy(auth).mode == "lazy" {
 		return time.Time{}, false
 	}
 	if auth != nil {
@@ -415,18 +425,18 @@ func (m *Manager) nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Du
 			return job.pendingUntil, true
 		}
 	}
-	next, scheduled := nextRefreshCheckAt(now, auth, interval)
+	next, scheduled := nextRefreshCheckAt(now, auth, interval, m.antigravityRefreshPolicy(auth).lead)
 	if quotaAt, quotaScheduled := m.claudeQuotaRevalidateAt(auth, now); quotaScheduled && (!scheduled || quotaAt.Before(next)) {
 		return quotaAt, true
 	}
 	return next, scheduled
 }
 
-func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
+func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration, override ...string) (time.Time, bool) {
 	if auth == nil {
 		return time.Time{}, false
 	}
-	if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) {
+	if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasClaudeAccountOnHoldDisabled(auth) {
 		return time.Time{}, false
 	}
 
@@ -521,6 +531,11 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time
 
 	provider := strings.ToLower(auth.Provider)
 	lead := ProviderRefreshLead(provider, auth.Runtime)
+	if len(override) > 0 {
+		if d, errParse := time.ParseDuration(override[0]); errParse == nil && d > 0 {
+			lead = &d
+		}
+	}
 	if lead == nil {
 		return time.Time{}, false
 	}

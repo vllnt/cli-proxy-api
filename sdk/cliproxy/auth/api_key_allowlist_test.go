@@ -222,7 +222,7 @@ func TestAuthSelectionEligibilityAPIKeyAllowlist(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := tt.e.allows(tt.auth); got != tt.want {
+			if got := tt.e.allows(tt.auth, ""); got != tt.want {
 				t.Fatalf("allows() = %v, want %v", got, tt.want)
 			}
 		})
@@ -239,7 +239,7 @@ func TestAllowedAuthsFromMetadataFailsClosed(t *testing.T) {
 	e := authSelectionEligibilityForRequest(context.Background(), cliproxyexecutor.Options{Metadata: map[string]any{
 		cliproxyexecutor.AllowedAuthsMetadataKey: "not-an-allowlist",
 	}})
-	if e.allowlist == nil || e.allows(&Auth{ID: "anything"}) {
+	if e.allowlist == nil || e.allows(&Auth{ID: "anything"}, "") {
 		t.Fatal("malformed restriction metadata must deny everything")
 	}
 }
