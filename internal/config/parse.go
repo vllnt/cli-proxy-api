@@ -61,6 +61,9 @@ func ParseConfigBytes(data []byte) (*Config, error) {
 	if errValidate := cfg.ValidateAPIKeyBudgets(); errValidate != nil {
 		return nil, errValidate
 	}
+	if errValidate := cfg.ValidateAPIKeyNames(); errValidate != nil {
+		return nil, errValidate
+	}
 	if errValidate := cfg.ValidateUsageStats(); errValidate != nil {
 		return nil, errValidate
 	}

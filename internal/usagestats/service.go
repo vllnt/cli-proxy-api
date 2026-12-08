@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -189,6 +190,23 @@ func (s *Service) nextSettings(cfg *config.Config, prev *settings) *settings {
 		id := HashedKeyID(key)
 		next.labelByID[id] = label
 		next.idByLabel[label] = id
+	}
+	// A display name (access.api-key-names) is shown instead of the policy label of the same key.
+	// Both stay usable as a filter; a name already taken by another key's label is not.
+	ids := make([]string, 0, len(cfg.APIKeyNames))
+	for id := range cfg.APIKeyNames {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		name := strings.TrimSpace(cfg.APIKeyNames[id])
+		if name == "" {
+			continue
+		}
+		next.labelByID[id] = name
+		if _, taken := next.idByLabel[name]; !taken {
+			next.idByLabel[name] = id
+		}
 	}
 	return next
 }

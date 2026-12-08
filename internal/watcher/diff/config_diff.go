@@ -238,6 +238,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if !reflect.DeepEqual(oldCfg.APIKeyLabels, newCfg.APIKeyLabels) {
 		changes = append(changes, fmt.Sprintf("api-key-labels count: %d -> %d (values redacted)", len(oldCfg.APIKeyLabels), len(newCfg.APIKeyLabels)))
 	}
+	if !reflect.DeepEqual(oldCfg.APIKeyNames, newCfg.APIKeyNames) {
+		changes = append(changes, fmt.Sprintf("api-key-names count: %d -> %d", len(oldCfg.APIKeyNames), len(newCfg.APIKeyNames)))
+	}
 	if !reflect.DeepEqual(oldCfg.APIKeyAuthAllowlist, newCfg.APIKeyAuthAllowlist) {
 		changes = append(changes, fmt.Sprintf("api-key-auth-allowlist entries: %d -> %d (contents redacted)", len(oldCfg.APIKeyAuthAllowlist), len(newCfg.APIKeyAuthAllowlist)))
 	}
