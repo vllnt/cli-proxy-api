@@ -109,6 +109,9 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if errValidate := cfg.ValidateAPIKeyBudgets(); errValidate != nil {
 		return nil, errValidate
 	}
+	if errValidate := cfg.ValidateAPIKeyNames(); errValidate != nil {
+		return nil, errValidate
+	}
 	if errValidate := cfg.ValidateUsageStats(); errValidate != nil {
 		return nil, errValidate
 	}

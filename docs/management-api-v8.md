@@ -74,6 +74,7 @@ the corresponding group value. Legacy field names are rejected by v8 writes.
 | Example path | Value or purpose |
 | --- | --- |
 | `/config/access/api-keys` | Client authentication keys, for example `["client-key"]`. |
+| `/config/access/api-key-names` | Display names by key id, for example `{"key-0a1b2c3d": "build box"}`; see `usage-stats.md`. |
 | `/config/api-keys` | All upstream provider groups. |
 | `/config/api-keys/codex` | Codex upstream groups. |
 | `/config/client/codex/optimize-multi-agent-v2` | Boolean, default `false`; applies to Codex clients across OAuth and API-key routes. |

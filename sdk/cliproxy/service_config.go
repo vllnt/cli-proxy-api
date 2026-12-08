@@ -202,6 +202,10 @@ func (s *Service) commitConfigUpdate(newCfg *config.Config) configCommit {
 		log.WithError(errValidate).Warn("rejected config update with invalid api-key budgets")
 		return configCommit{}
 	}
+	if errValidate := newCfg.ValidateAPIKeyNames(); errValidate != nil {
+		log.WithError(errValidate).Warn("rejected config update with invalid api-key names")
+		return configCommit{}
+	}
 	if errValidate := newCfg.ValidateHomeAPIKeyBudgets(); errValidate != nil {
 		log.WithError(errValidate).Warn("rejected config update with api-key budgets in Home mode")
 		return configCommit{}

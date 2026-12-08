@@ -79,6 +79,7 @@ type apiCallCache struct {
 	mu        sync.Mutex
 	entries   map[string]*apiCallCacheEntry
 	flight    singleflight.Group
+	epoch     uint64 // bumped by forget; reads begun before it are not saved
 	now       func() time.Time
 	cacheable func(*url.URL) bool
 }
@@ -187,12 +188,44 @@ func headerValues(h map[string][]string, name string) []string {
 	return nil
 }
 
+// begin marks the start of an upstream read; pass the result to store.
+func (c *apiCallCache) begin() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.epoch
+}
+
+// forget drops the saved answers of one credential for one host. A write through that
+// credential (for example spending a Codex reset credit) can change what those reads
+// return, so the next read asks upstream instead of serving an answer from before it.
+func (c *apiCallCache) forget(authIndex, host string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.epoch++
+	for k := range c.entries {
+		parts := strings.SplitN(k, "\x00", 3)
+		if len(parts) != 3 || parts[0] != authIndex {
+			continue
+		}
+		if u, err := url.Parse(parts[2]); err == nil && strings.EqualFold(u.Hostname(), host) {
+			delete(c.entries, k)
+		}
+	}
+}
+
 // store records the result of an upstream call and returns what to hand to the
-// caller. A nil upstream means the call itself failed (transport error).
-func (c *apiCallCache) store(key string, upstream *apiCallResponse) (apiCallResponse, bool) {
+// caller. A nil upstream means the call itself failed (transport error). A read that
+// began before a forget is handed to its caller but not saved: it may predate the write.
+func (c *apiCallCache) store(key string, upstream *apiCallResponse, began uint64) (apiCallResponse, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
+	if began != c.epoch {
+		if upstream == nil {
+			return apiCallResponse{}, false
+		}
+		return annotateAPICallResponse(upstream, "miss", 0, 0, 0), true
+	}
 	e := c.entries[key]
 	if e == nil {
 		c.evictLocked(now)

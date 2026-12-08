@@ -19,8 +19,9 @@ API read ──> open read-only (250ms) ──> scan time range + merge this pro
 ```
 
 - **Key id.** A client key is stored as `key-` + the first 8 hex digits of its sha256. Requests without
-  a client key are `no-key`. Labels come from `access.api-key-labels` **at query time**, so adding or
-  renaming a label never splits history. A raw key is never stored, logged or returned.
+  a client key are `no-key`. Labels are resolved **at query time**, so adding or renaming one never
+  splits history: a key's `access.api-key-names` display name, else its `access.api-key-labels`
+  label. A raw key is never stored, logged or returned.
 - **Dimensions.** Model (`unknown` when empty), provider (`unknown`), effort (the record's reasoning
   effort, else the request's, else `unset`; lower case).
 - **Counters** per bucket: `requests`, `failed`, `input_tokens` (uncached input), `cache_read_tokens`,
@@ -77,6 +78,29 @@ usage-stats:
   w.cache-read + unclassified (weight 1, as in budgets).
 - Changes to prices, weights, labels and retention apply on hot reload without a restart. Usage stats
   are disabled in Home mode.
+
+## Key names
+
+`access.api-key-names` gives a client key a human display name without touching access policy:
+
+```yaml
+access:
+  api-key-names:
+    key-0a1b2c3d: "build box"   # key id -> name
+```
+
+- The map key is the key id above, so the config never needs the key value for a name.
+- A name is 1 to 64 characters, with no leading or trailing whitespace and no control characters.
+- An id whose key is no longer in `access.api-keys` is ignored, so removing a key never breaks the
+  config.
+- Names are display only. `access.api-key-labels` stays the identity used by
+  `api-key-auth-allowlist` and `api-key-budgets`, and renaming a key never changes what it may
+  access. In responses the name replaces the label; the `keys` filter accepts the id, the label or
+  the name.
+- Set, rename and clear through the v8 config API (management key required):
+  `PATCH /v8/management/config/access/api-key-names` with `{"key-0a1b2c3d": "build box"}`,
+  `GET` the same path to read all names, and
+  `DELETE /v8/management/config/access/api-key-names/key-0a1b2c3d` to clear one.
 
 ## API
 

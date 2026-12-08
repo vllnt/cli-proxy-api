@@ -103,6 +103,10 @@ type SDKConfig struct {
 	// The values are secrets: treat them like APIKeys.
 	APIKeyLabels map[string]string `yaml:"api-key-labels,omitempty" json:"api-key-labels,omitempty"`
 
+	// APIKeyNames maps a usage-stats key id ("key-" + 8 hex of sha256) to a display name
+	// (access.api-key-names). Display only: it never changes what a key may access.
+	APIKeyNames map[string]string `yaml:"api-key-names,omitempty" json:"api-key-names,omitempty"`
+
 	// APIKeyAuthAllowlist maps a label to the credentials its client key may use
 	// (access.api-key-auth-allowlist). Keys without a label or entry keep full access.
 	APIKeyAuthAllowlist map[string]APIKeyAuthAllowlist `yaml:"api-key-auth-allowlist,omitempty" json:"api-key-auth-allowlist,omitempty"`

@@ -161,6 +161,12 @@ access:
     - "your-api-key-2"
     - "your-api-key-3"
 
+  # Optional: display names for client keys in the management panel and usage stats. Keyed by
+  # the key id ("key-" + first 8 hex digits of the key's sha256), so no key value is stored here.
+  # Display only: it never changes what a key may access. See docs/usage-stats.md.
+  # api-key-names:
+  #   key-0a1b2c3d: "build box"
+
   # Optional: restrict a client API key to some upstream credentials (accounts).
   # api-key-labels maps a label to a key from api-keys above; treat it like api-keys.
   # A key without a label, or a label without an allowlist entry, keeps full access.
@@ -1498,7 +1504,8 @@ multimedia:
 # Persistent usage stats per client API key, model, provider and effort (on by default).
 # Served read-only under /v8/management/observability/usage/stats. See docs/usage-stats.md.
 # Cost is an estimate computed at query time from the prices below; keys are stored as
-# "key-" + 8 hex digits of their sha256 and shown with their api-key-labels label.
+# "key-" + 8 hex digits of their sha256 and shown with their api-key-names name, else their
+# api-key-labels label.
 # usage-stats:
 #   enabled: true              # default true
 #   path: ""                   # default <auth-dir>/usage-stats.db
