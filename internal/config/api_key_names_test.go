@@ -35,6 +35,11 @@ func TestValidateAPIKeyNames(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("error = %v, want it to contain %q", err, tc.wantErr)
 			}
+			for id := range tc.names {
+				if !strings.HasPrefix(id, "key-") && strings.Contains(err.Error(), id) {
+					t.Fatalf("error echoes the rejected entry: %v", err)
+				}
+			}
 		})
 	}
 }
