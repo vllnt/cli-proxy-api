@@ -336,14 +336,21 @@ window remains unknown: for example, fresh weekly headroom can clear a stored
 weekly-only block even if the short window is null, but it cannot clear a stored
 short-window block.
 
-For Codex, a credential-level quota hold (the default after a
-`usage_limit_reached` 429) clears only when the base `rate_limit` reports
-`allowed:true`, `limit_reached:false`, and every present window
-`used_percent` below 100. A model-scoped hold (`codex.model-level-cooling: true`)
-additionally requires that no `additional_rate_limits[]` entry whose
-`limit_name` matches the model is exhausted; an entry with no `rate_limit` is
-treated as exhausted. A body with duplicate keys, wrong field types, no base
-window, or a non-200 status is unusable and clears nothing (HTTP 502). Codex
+For Codex, a rate limit has proven headroom when it reports `allowed:true` and
+`limit_reached:false`, has at least one window, and every window has
+`used_percent` below 100 and, when `reset_at` is present, a `reset_at` still in
+the future. A window whose reset time has passed describes an elapsed window
+and proves nothing. A credential-level quota hold (the default after a
+`usage_limit_reached` 429) clears only when the base `rate_limit` and every
+`additional_rate_limits[]` entry have proven headroom. A model-scoped hold
+(`codex.model-level-cooling: true`) clears when the base `rate_limit` and every
+additional entry whose `limit_name` matches the model have proven headroom.
+An entry without a `rate_limit` or without windows is unknown and keeps the
+hold. A model whose cooldown also comes from a later non-quota rejection (for
+example a transient capacity 429) keeps that cooldown. A body with duplicate
+keys, wrong field types, no base window, or a non-200 status is unusable and
+clears nothing (HTTP 502). An auth file whose `access_token` or `account_id` no
+longer matches the runtime credential makes the read stale (HTTP 409). Codex
 credentials that route through SIWC are not supported (HTTP 400).
 
 Independent model errors, disabled credentials/models, and active forced

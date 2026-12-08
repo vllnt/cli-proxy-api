@@ -63,10 +63,12 @@ type claudeQuotaUsage map[string]claudeUsageWindow
 
 // quotaObservation is one fresh provider usage read. restored reports whether
 // it proves headroom for a quota hold: model is empty for a credential-level
-// hold. signals replace the stored observation snapshot.
+// hold. signals replace the stored observation snapshot. modelQuotaOnly, when
+// set, must also hold before a model-local quota state is reset.
 type quotaObservation struct {
-	signals  map[string]string
-	restored func(q QuotaState, model string, now time.Time) bool
+	signals        map[string]string
+	restored       func(q QuotaState, model string, now time.Time) bool
+	modelQuotaOnly func(state *ModelState) bool
 }
 
 // ReconcileQuota performs a non-spending, fixed-origin usage read. Neither
@@ -248,6 +250,11 @@ func (m *Manager) claudeQuotaFileFence(a *Auth) (string, string, error) {
 	// A file replacement not yet adopted by the watcher must not let the old
 	// runtime token authorize clearing the new credential's cooldown.
 	if ojson.GetBytes(data, "access_token").String() != authAccessToken(a) || ojson.GetBytes(data, "disabled").Bool() {
+		return "", "", ErrQuotaObservationStale
+	}
+	// The Codex usage read also sends the account binding.
+	if strings.EqualFold(strings.TrimSpace(a.Provider), "codex") &&
+		strings.TrimSpace(ojson.GetBytes(data, "account_id").String()) != authMetadataString(a, "account_id") {
 		return "", "", ErrQuotaObservationStale
 	}
 	return path, canonicalAuthFileDigest(data), nil
@@ -512,7 +519,7 @@ func reconcileQuotaState(a *Auth, observation quotaObservation, now time.Time) (
 			models = append(models, model)
 		} else if !wrapped && state.Status != StatusDisabled && state.Quota.Exceeded && state.Quota.Reason == "quota" &&
 			!effectiveModelForceUntil(state).After(now) && statusCodeFromResult(state.LastError) == http.StatusTooManyRequests &&
-			observation.restored(state.Quota, model, now) {
+			observation.restored(state.Quota, model, now) && (observation.modelQuotaOnly == nil || observation.modelQuotaOnly(state)) {
 			resetModelState(state, now)
 			models = append(models, model)
 		}

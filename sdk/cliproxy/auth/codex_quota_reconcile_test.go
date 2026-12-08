@@ -367,9 +367,9 @@ func TestCodexQuotaReconcileKeepsUnprovenHolds(t *testing.T) {
 		{"matching additional limit exhausted", codexUsageBody(true, false, 0, 0, exhaustedLimit("GPT_Test_Sol")), true, "blocked", nil},
 		{"unknown matching additional limit", codexUsageBody(true, false, 0, 0, `[{"limit_name":"gpt-test-sol","rate_limit":null}]`), true, "blocked", nil},
 		{"unrelated additional limit exhausted", codexUsageBody(true, false, 0, 0, exhaustedLimit("other-family")), true, "reconciled", []string{codexReconcileModel}},
-		// A credential-scoped 429 is a credential-level hold: base headroom
-		// alone proves it, including its propagated copy on the 429 model.
-		{"credential hold follows base headroom", codexUsageBody(true, false, 0, 0, exhaustedLimit("gpt-test-sol")), false, "reconciled", []string{codexReconcileModel, codexOtherModel}},
+		// A credential-level hold could stem from any additional limit, so an
+		// exhausted one keeps the whole hold.
+		{"credential hold needs additional headroom", codexUsageBody(true, false, 0, 0, exhaustedLimit("gpt-test-sol")), false, "blocked", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()

@@ -17,21 +17,28 @@ type codexRateLimit struct {
 	resetAt               map[string]int64   // window name -> unix seconds, when present
 }
 
-func (r codexRateLimit) exhausted() bool {
-	if !r.allowed || r.limitReached {
-		return true
+// headroom reports proven headroom at now: allowed, not reached, at least one
+// window, and every window below 100%. A window whose reset_at is not after now
+// describes an elapsed window, so it is unknown rather than proof. A nil limit
+// is unknown.
+func (r *codexRateLimit) headroom(now time.Time) bool {
+	if r == nil || !r.allowed || r.limitReached || len(r.used) == 0 {
+		return false
 	}
-	for _, used := range r.used {
+	for window, used := range r.used {
 		if used >= 100 {
-			return true
+			return false
+		}
+		if reset, ok := r.resetAt[window]; ok && !time.Unix(reset, 0).After(now) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 type codexAdditionalLimit struct {
-	name      string
-	exhausted bool
+	name string
+	rate *codexRateLimit // nil when the limit has no rate_limit object
 }
 
 type codexQuotaUsage struct {
@@ -39,27 +46,33 @@ type codexQuotaUsage struct {
 	additional []codexAdditionalLimit
 }
 
-// observation proves headroom for a credential-level hold only from the base
-// rate limit. A model-scoped hold also needs every additional limit whose name
-// matches that model to have headroom.
+// observation proves headroom only when the base rate limit has it and so do
+// the additional limits that could have caused the hold: all of them for a
+// credential-level hold, those whose name matches the model for a model hold.
 func (u codexQuotaUsage) observation() quotaObservation {
 	return quotaObservation{
 		signals: u.signals(),
-		restored: func(_ QuotaState, model string, _ time.Time) bool {
-			if u.base.exhausted() {
+		restored: func(_ QuotaState, model string, now time.Time) bool {
+			if !u.base.headroom(now) {
 				return false
 			}
-			if model == "" {
-				return true
-			}
 			for _, limit := range u.additional {
-				if limit.exhausted && codexLimitMatchesModel(limit.name, model) {
+				if (model == "" || codexLimitMatchesModel(limit.name, model)) && !limit.rate.headroom(now) {
 					return false
 				}
 			}
 			return true
 		},
+		modelQuotaOnly: codexModelHoldIsQuotaOnly,
 	}
+}
+
+// codexModelHoldIsQuotaOnly reports whether a model's cooldown is explained by
+// its quota hold alone. A later transient capacity rejection, or any deadline
+// beyond the quota recovery, belongs to another cause that clearing the model
+// state would erase.
+func codexModelHoldIsQuotaOnly(state *ModelState) bool {
+	return !isTransientRateLimitResultError(state.LastError) && !state.NextRetryAfter.After(state.Quota.NextRecoverAt)
 }
 
 func (u codexQuotaUsage) signals() map[string]string {
@@ -115,16 +128,15 @@ func parseCodexQuotaUsage(body []byte) (codexQuotaUsage, error) {
 				valid = false
 				return false
 			}
-			// A limit without a rate_limit object is unknown, so it counts as
-			// exhausted for any model it matches.
-			limit := codexAdditionalLimit{name: name.String(), exhausted: true}
+			// A limit without a rate_limit object stays unknown (nil).
+			limit := codexAdditionalLimit{name: name.String()}
 			if rate := item.Get("rate_limit"); rate.Exists() && rate.Type != ojson.Null {
 				parsed, okLimit := parseCodexRateLimit(rate)
 				if !okLimit {
 					valid = false
 					return false
 				}
-				limit.exhausted = parsed.exhausted()
+				limit.rate = &parsed
 			}
 			usage.additional = append(usage.additional, limit)
 			return true
