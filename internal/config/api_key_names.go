@@ -23,7 +23,8 @@ func (c *SDKConfig) ValidateAPIKeyNames() error {
 	}
 	for _, id := range sortedKeys(c.APIKeyNames) {
 		if !apiKeyNameIDPattern.MatchString(id) {
-			return fmt.Errorf("access.api-key-names: %q is not a key id (key- plus 8 lowercase hex digits)", id)
+			// Never echo the entry: a pasted key value must not reach errors or logs.
+			return fmt.Errorf("access.api-key-names: an entry (%d characters) is not a key id (key- plus 8 lowercase hex digits)", len(id))
 		}
 		name := c.APIKeyNames[id]
 		if strings.TrimSpace(name) == "" {
