@@ -114,7 +114,7 @@ func (l *authAutoRefreshLoop) runRefreshJob(ctx context.Context, job *authRefres
 	}
 	defer release()
 	if job.quotaReconcile {
-		_, _ = l.manager.reconcileClaudeQuota(ctx, job.id, job.registrationEpoch)
+		_, _ = l.manager.reconcileQuota(ctx, job.id, job.registrationEpoch)
 		return
 	}
 	refreshCtx := withAutoRefreshPersistDone(withBackgroundRefresh(ctx), release)

@@ -6,6 +6,14 @@
 # upstream fixtures and test data (they are not in our control). This job
 # still runs the template's tests, gitleaks over the new-commit range, and
 # check-commit-emails.sh over the new-commit range (PR or pushed range).
+#
+# "New" excludes every commit already reachable from upstream main (fetched
+# read-only below): an upstream-sync merge puts hundreds of upstream commits in
+# the PR range, and their authors, emails and test fixtures are not ours. Our
+# own commits stay in scope, including the merge commit itself: its metadata is
+# checked, and scripts/scan-merge-resolution.sh scans the lines it adds that
+# exist in none of its parents (gitleaks' git mode prints no diff for merges).
+# If the upstream fetch fails the job fails; it never scans less.
 # Do not print secret or personal values in logs.
 
 name: Privacy Guard
@@ -65,22 +73,42 @@ jobs:
           fi
           echo "range=$RANGE" >> "$GITHUB_OUTPUT"
           echo "Using commit range $RANGE"
-      - name: Scan new commits for secrets
+      - name: Fetch upstream main (read-only)
+        id: upstream
+        env:
+          UPSTREAM_URL: https://github.com/router-for-me/CLIProxyAPI.git
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
-          range="${{ steps.range.outputs.range }}"
-          if [[ "$range" == "HEAD" ]]; then
-            git rev-list -n 1 HEAD >/dev/null
-          elif ! git rev-list "$range" | grep -q .; then
+          # Full history of a public repo, no credentials (checkout does not
+          # persist any). Any failure here fails the job.
+          git fetch --no-tags "$UPSTREAM_URL" main
+          sha="$(git rev-parse --verify "FETCH_HEAD^{commit}")"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Excluding commits reachable from upstream main $sha"
+      - name: Scan new commits for secrets
+        env:
+          RANGE: ${{ steps.range.outputs.range }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # -n 1 and a captured value: piping the full list into `grep -q`
+          # can SIGPIPE under pipefail and look like "no commits".
+          first="$(git rev-list -n 1 "$RANGE" --not "$UPSTREAM_SHA")"
+          if [[ -z "$first" ]]; then
             echo "No new commits in range; skipping gitleaks"
             exit 0
           fi
-          gitleaks detect --source . --log-opts="$range" --redact --no-banner --exit-code 1
+          gitleaks detect --source . --log-opts="$RANGE --not $UPSTREAM_SHA" --redact --no-banner --exit-code 1
+          bash scripts/scan-merge-resolution.sh "$RANGE" "$UPSTREAM_SHA"
       - name: Test denylist guard
         run: bash scripts/test-privacy-denylist.sh
       - name: Test commit-metadata email check
         run: bash scripts/test-check-commit-emails.sh
+      - name: Test merge-resolution scan
+        run: bash scripts/test-scan-merge-resolution.sh
       - name: Check commit emails and trailers
         env:
           PRIVACY_COMMIT_RANGE: ${{ steps.range.outputs.range }}
+          PRIVACY_EXCLUDE_REV: ${{ steps.upstream.outputs.sha }}
         run: bash scripts/check-commit-emails.sh

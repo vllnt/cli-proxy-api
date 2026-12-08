@@ -13,6 +13,12 @@
 #   --range <rev> | --all   command-line flags
 #   otherwise               --all
 #
+# Exclusion (optional): $PRIVACY_EXCLUDE_REV is a revision whose reachable
+# commits are skipped, i.e. `git rev-list <range> --not <rev>`. A public fork
+# sets it to upstream's default branch so that commits it merged from upstream
+# are not attributed to the fork. Unset or empty: nothing is excluded. A value
+# that is not a commit is misuse (exit 2), never a silent no-op.
+#
 # Allowed emails (override with $ALLOWED_EMAIL_PATTERN):
 #   *@users.noreply.github.com  and  noreply@github.com
 #
@@ -75,13 +81,22 @@ commits="$(mktemp)"
 findings="$(mktemp)"
 trap 'rm -f "$commits" "$findings"' EXIT
 
+exclude=()
+if [[ -n "${PRIVACY_EXCLUDE_REV:-}" ]]; then
+  if ! git rev-parse --verify --quiet "${PRIVACY_EXCLUDE_REV}^{commit}" >/dev/null; then
+    echo "error: PRIVACY_EXCLUDE_REV is not a commit" >&2
+    exit 2
+  fi
+  exclude=(--not "$PRIVACY_EXCLUDE_REV")
+fi
+
 if [[ "$RANGE" == "--all" ]]; then
-  if ! git rev-list --all > "$commits" 2>/dev/null; then
+  if ! git rev-list --all ${exclude[@]+"${exclude[@]}"} > "$commits" 2>/dev/null; then
     echo "error: could not list commits for --all" >&2
     exit 2
   fi
 else
-  if ! git rev-list "$RANGE" > "$commits" 2>/dev/null; then
+  if ! git rev-list "$RANGE" ${exclude[@]+"${exclude[@]}"} > "$commits" 2>/dev/null; then
     echo "error: invalid commit range" >&2
     exit 2
   fi

@@ -32,12 +32,12 @@ func (h *Handler) ReconcileQuota(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "body must contain only auth_index"})
 		return
 	}
-	result, errReconcile := h.authManager.ReconcileClaudeQuotaByIndex(c.Request.Context(), index.String())
+	result, errReconcile := h.authManager.ReconcileQuotaByIndex(c.Request.Context(), index.String())
 	if result == nil {
 		status := http.StatusBadGateway
 		state := "error"
 		message := "provider quota usage unavailable"
-		if errors.Is(errReconcile, coreauth.ErrClaudeQuotaUnsupported) {
+		if errors.Is(errReconcile, coreauth.ErrQuotaUnsupported) {
 			status = http.StatusBadRequest
 			message = errReconcile.Error()
 		}
