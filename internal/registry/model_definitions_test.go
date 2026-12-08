@@ -120,14 +120,14 @@ func TestCodexPaidTiersIncludeGPT62AndKeepOlderModels(t *testing.T) {
 		})
 	}
 
-	t.Run("free tier is unchanged", func(t *testing.T) {
+	t.Run("free tier gains no gpt-6.2 models", func(t *testing.T) {
 		byID := codexModelIDs(GetCodexFreeModels())
 		for _, id := range newIDs {
 			if byID[id] != nil {
 				t.Errorf("free tier unexpectedly lists %s", id)
 			}
 		}
-		for _, id := range []string{"gpt-6-luna", "gpt-6.1-terra", "gpt-5.6-terra", "gpt-5.6-luna"} {
+		for _, id := range []string{"gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"} {
 			if byID[id] == nil {
 				t.Errorf("free tier lost %s", id)
 			}

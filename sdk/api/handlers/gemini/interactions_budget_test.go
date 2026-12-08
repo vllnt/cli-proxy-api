@@ -163,7 +163,8 @@ func TestInteractionsStreamAdmissionDoesNotRaceWithKeepAlives(t *testing.T) {
 
 	serveInteractionsStream(t, recorder, exec, true)
 
-	if !strings.Contains(recorder.Body.String(), ": keep-alive\n\n") {
+	// Interactions heartbeats are empty SSE frames, written before the first data frame.
+	if !strings.HasPrefix(recorder.Body.String(), string(geminiSSEKeepAliveFrame)) {
 		t.Fatalf("no keep-alive reached the client: %q", recorder.Body.String())
 	}
 }

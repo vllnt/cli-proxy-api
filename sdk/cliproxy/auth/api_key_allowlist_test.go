@@ -517,18 +517,25 @@ func requireInvokedWithin(t *testing.T, f *allowlistFixture, calls []string, wan
 }
 
 func TestAPIKeyAuthAllowlistAntigravityCreditsFallbackStaysInsideAllowlist(t *testing.T) {
-	m := &Manager{
-		auths: map[string]*Auth{
-			"ag-allowed":  {ID: "ag-allowed", Provider: "antigravity"},
-			"ag-tagged":   {ID: "ag-tagged", Provider: "antigravity", Attributes: map[string]string{"tags": "monitor-pool"}},
-			"ag-disallow": {ID: "ag-disallow", Provider: "antigravity"},
-		},
-		executors: map[string]ProviderExecutor{"antigravity": schedulerTestExecutor{}},
+	const creditsModel = "claude-sonnet-4-6"
+	m := NewManager(nil, nil, nil)
+	m.RegisterExecutor(&antigravityCreditsFallbackExecutor{})
+	for _, auth := range []*Auth{
+		{ID: "ag-allowed", Provider: "antigravity", Status: StatusActive},
+		{ID: "ag-tagged", Provider: "antigravity", Status: StatusActive, Attributes: map[string]string{"tags": "monitor-pool"}},
+		{ID: "ag-disallow", Provider: "antigravity", Status: StatusActive},
+	} {
+		registry.GetGlobalRegistry().RegisterClient(auth.ID, "antigravity", []*registry.ModelInfo{{ID: creditsModel}})
+		authID := auth.ID
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+		if _, errReg := m.Register(context.Background(), auth); errReg != nil {
+			t.Fatalf("Register(%s) error = %v", auth.ID, errReg)
+		}
 	}
 	opts := cliproxyexecutor.Options{Metadata: map[string]any{
 		cliproxyexecutor.AllowedAuthsMetadataKey: cliproxyexecutor.NewAllowedAuths([]string{"ag-allowed"}, []string{"monitor-pool"}),
 	}}
-	candidates, err := m.findAllAntigravityCreditsCandidateAuths(context.Background(), "claude-sonnet-4-6", opts)
+	candidates, err := m.findAllAntigravityCreditsCandidateAuths(context.Background(), creditsModel, opts)
 	if err != nil {
 		t.Fatalf("findAllAntigravityCreditsCandidateAuths() error = %v", err)
 	}
@@ -540,7 +547,7 @@ func TestAPIKeyAuthAllowlistAntigravityCreditsFallbackStaysInsideAllowlist(t *te
 		t.Fatalf("credits candidates = %v, want only ag-allowed and ag-tagged", got)
 	}
 
-	all, err := m.findAllAntigravityCreditsCandidateAuths(context.Background(), "claude-sonnet-4-6", cliproxyexecutor.Options{})
+	all, err := m.findAllAntigravityCreditsCandidateAuths(context.Background(), creditsModel, cliproxyexecutor.Options{})
 	if err != nil || len(all) != 3 {
 		t.Fatalf("unrestricted credits candidates = %d (err %v), want 3", len(all), err)
 	}
