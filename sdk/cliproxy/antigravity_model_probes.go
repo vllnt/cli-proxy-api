@@ -235,7 +235,8 @@ func lazyCatalogAvailabilityModel(model string) string {
 func (s *Service) isLazyAntigravityCatalogAuthEligible(ctx context.Context, a *coreauth.Auth, model string, now time.Time) bool {
 	if a == nil || !strings.EqualFold(a.Provider, "antigravity") || isAntigravityAuthDisabled(a) || a.RequiresSignIn ||
 		coreauth.HasUnauthorizedAuthFailure(a) || coreauth.HasAntigravityTOSViolation(a) ||
-		isAntigravityTokenTerminallySuppressed(a) || coreauth.IsLazyAntigravityCatalogAuthExcluded(ctx, a.ID) {
+		isAntigravityTokenTerminallySuppressed(a) || coreauth.IsLazyAntigravityCatalogAuthExcluded(ctx, a.ID) ||
+		!coreauth.IsLazyAntigravityCatalogAuthAllowed(ctx, a) {
 		return false
 	}
 	return s.coreManager.IsAuthAvailableForLazyCatalogDiscovery(a, lazyCatalogAvailabilityModel(model), now)

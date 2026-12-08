@@ -2018,6 +2018,34 @@ func IsLazyAntigravityCatalogAuthExcluded(ctx context.Context, authID string) bo
 	return ok
 }
 
+type lazyCatalogAllowedAuthsKey struct{}
+
+// withLazyAntigravityCatalogAllowedAuths scopes lazy catalog discovery to the calling
+// client API key's credential allowlist, so discovery never refreshes or probes, and
+// never warms in place of an allowed account, a credential the request cannot use.
+func withLazyAntigravityCatalogAllowedAuths(ctx context.Context, opts cliproxyexecutor.Options) context.Context {
+	if ctx == nil {
+		return ctx
+	}
+	if allowed := allowedAuthsFromOptions(opts); allowed != nil {
+		return context.WithValue(ctx, lazyCatalogAllowedAuthsKey{}, allowed)
+	}
+	return ctx
+}
+
+// IsLazyAntigravityCatalogAuthAllowed reports whether the current request's client API key
+// allowlist permits auth for lazy catalog discovery. Unrestricted requests allow every auth.
+func IsLazyAntigravityCatalogAuthAllowed(ctx context.Context, auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	if ctx == nil {
+		return true
+	}
+	allowed, _ := ctx.Value(lazyCatalogAllowedAuthsKey{}).(*cliproxyexecutor.AllowedAuths)
+	return allowed.Allows(auth.ID, func(tag string) bool { return authHasTag(auth, tag) })
+}
+
 // RefreshExpiredAntigravityForDiscovery rechecks the credential after acquiring the regular refresh lock.
 func (m *Manager) RefreshExpiredAntigravityForDiscovery(ctx context.Context, a *Auth) (*Auth, error) {
 	if a == nil || !strings.EqualFold(a.Provider, "antigravity") || m.antigravityRefreshPolicy(a).mode != "lazy" {

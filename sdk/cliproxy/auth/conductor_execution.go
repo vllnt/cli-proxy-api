@@ -464,7 +464,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
 	if slices.Contains(normalized, "antigravity") {
-		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
+		m.EnsureLazyAntigravityCatalog(withLazyAntigravityCatalogAllowedAuths(ctx, opts), req.Model)
 	}
 	opts, errOwner := m.withContinuationAuth(ctx, normalized, req, opts)
 	if errOwner != nil {
@@ -668,7 +668,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
 	if slices.Contains(normalized, "antigravity") {
-		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
+		m.EnsureLazyAntigravityCatalog(withLazyAntigravityCatalogAllowedAuths(ctx, opts), req.Model)
 	}
 	opts, errOwner := m.withContinuationAuth(ctx, normalized, req, opts)
 	if errOwner != nil {
@@ -771,7 +771,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
 	if slices.Contains(normalized, "antigravity") {
-		m.EnsureLazyAntigravityCatalog(ctx, req.Model)
+		m.EnsureLazyAntigravityCatalog(withLazyAntigravityCatalogAllowedAuths(ctx, opts), req.Model)
 	}
 	opts, errOwner := m.withContinuationAuth(ctx, normalized, req, opts)
 	if errOwner != nil {
@@ -1681,7 +1681,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 	if pinnedAuthIDFromMetadata(pickOpts.Metadata) != "" || !m.lazyAntigravityCatalogEnabled() {
 		return auth, executor, provider, errPick
 	}
-	discoveryCtx := withLazyAntigravityCatalogExcludedAuths(ctx, tried)
+	discoveryCtx := withLazyAntigravityCatalogAllowedAuths(withLazyAntigravityCatalogExcludedAuths(ctx, tried), pickOpts)
 	m.EnsureLazyAntigravityCatalog(discoveryCtx, routeModel)
 	return m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
 }

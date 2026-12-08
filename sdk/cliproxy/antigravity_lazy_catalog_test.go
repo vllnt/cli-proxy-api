@@ -1430,3 +1430,73 @@ func TestAntigravityLazyCatalogWarmHitRetriesFailedPersistenceWithoutModelReplac
 		}
 	})
 }
+
+// A client API key restricted to one account must not make lazy discovery refresh or
+// probe accounts outside its allowlist, even though final routing still honors it.
+func TestAntigravityLazyCatalogHonorsClientKeyAllowlist(t *testing.T) {
+	resetAntigravityCapabilityCache()
+	t.Cleanup(resetAntigravityCapabilityCache)
+	const model = "lazy-allowlist-scope-model-9124"
+
+	var mu sync.Mutex
+	var probeBearers []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		probeBearers = append(probeBearers, r.Header.Get("Authorization"))
+		mu.Unlock()
+		_, _ = fmt.Fprintf(w, `{"models":{%q:{"maxTokens":1}}}`, model)
+	}))
+	defer server.Close()
+
+	cfg := &config.Config{}
+	cfg.Antigravity.RefreshMode = "lazy"
+	mgr := coreauth.NewManager(nil, nil, nil)
+	mgr.SetConfig(cfg)
+	exec := &mockAntigravityLazyFailoverExecutor{}
+	mgr.RegisterExecutor(exec)
+	s := &Service{cfg: cfg, coreManager: mgr}
+	mgr.SetLazyAntigravityCatalogResolver(s.ensureLazyAntigravityCatalog)
+
+	register := func(name string) string {
+		acc := antigravityTestAuth(name, server.URL)
+		acc.Metadata["expired"] = time.Now().Add(-time.Hour).Format(time.RFC3339)
+		acc.Metadata["refresh_token"] = "rt-" + name
+		regAcc, errReg := mgr.Register(t.Context(), acc)
+		if errReg != nil {
+			t.Fatal(errReg)
+		}
+		t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(regAcc.ID) })
+		return regAcc.ID
+	}
+	for i := 0; i < 8; i++ {
+		register(fmt.Sprintf("%s-other-%02d", t.Name(), i))
+	}
+	allowedID := register(t.Name() + "-zz-allowed")
+
+	opts := cliproxyexecutor.Options{Metadata: map[string]any{
+		cliproxyexecutor.AllowedAuthsMetadataKey: cliproxyexecutor.NewAllowedAuths([]string{allowedID}, nil),
+	}}
+	resp, errExec := mgr.Execute(t.Context(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, opts)
+	s.WaitAntigravityProbes()
+	if errExec != nil {
+		t.Fatalf("Execute: %v", errExec)
+	}
+	if string(resp.Payload) != "ok:"+allowedID {
+		t.Fatalf("routed to %q, want allowed account", string(resp.Payload))
+	}
+	exec.mu.Lock()
+	refreshed := append([]string(nil), exec.refreshedIDs...)
+	exec.mu.Unlock()
+	for _, id := range refreshed {
+		if id != allowedID {
+			t.Fatalf("discovery refreshed a credential outside the allowlist: %v", refreshed)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, bearer := range probeBearers {
+		if bearer != "Bearer refreshed-token-"+allowedID {
+			t.Fatalf("discovery probed with a credential outside the allowlist: %v", probeBearers)
+		}
+	}
+}
