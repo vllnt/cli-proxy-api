@@ -227,3 +227,45 @@ func TestAPICallCacheDefaultMatcherOnlyAllowsKnownQuotaEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func (ch *cacheHarness) callMethod(t *testing.T, method, path string) {
+	t.Helper()
+	payload := map[string]any{"method": method, "url": ch.upstream.URL + path, "auth_index": ch.authIndex, "data": "{}"}
+	b, _ := json.Marshal(payload)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(b)))
+	req.Header.Set("Content-Type", "application/json")
+	ch.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("management status = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// Spending a reset credit is a POST through the same credential. The saved credit count
+// predates it, so the next read must ask upstream even inside the minimum refresh window.
+func TestAPICallCacheWriteForgetsSavedAnswersForCredential(t *testing.T) {
+	ch := newCacheHarness(t, 0)
+	before := ch.call(t, "/usage", nil)
+	ch.callMethod(t, http.MethodPost, "/usage/consume")
+	after := ch.call(t, "/usage", nil)
+	if cacheState(after) != "miss" || after.Body == before.Body {
+		t.Fatalf("read after a write state = %q body %q (before %q)", cacheState(after), after.Body, before.Body)
+	}
+	if got := ch.calls.Load(); got != 3 {
+		t.Fatalf("upstream calls = %d, want 3", got)
+	}
+}
+
+// A read already on its way upstream when the write happened may carry the old answer;
+// it is handed to its caller but not saved for later readers.
+func TestAPICallCacheDoesNotSaveReadThatRacedAWrite(t *testing.T) {
+	ch := newCacheHarness(t, 0)
+	epoch := ch.cache.begin()
+	ch.cache.forget(ch.authIndex, "127.0.0.1")
+	if _, ok := ch.cache.store("k", &apiCallResponse{StatusCode: 200, Body: `{}`}, epoch); !ok {
+		t.Fatal("racing read was not handed to its caller")
+	}
+	if _, ok := ch.cache.lookup("k", false); ok {
+		t.Fatal("a read that raced a write was saved")
+	}
+}
