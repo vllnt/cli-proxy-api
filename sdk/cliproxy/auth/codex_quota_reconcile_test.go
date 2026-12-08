@@ -546,3 +546,47 @@ func TestCodexQuotaAutomaticRevalidation(t *testing.T) {
 		t.Fatalf("automatic read calls=%d did not restore routing", *calls)
 	}
 }
+
+// Two in-flight requests on one model can return a transient capacity 429 and
+// a usage_limit_reached 429 in either order. The merged cooldown must keep the
+// capacity cause, in memory and across a restart, so reconcile leaves it.
+func TestCodexQuotaReconcileKeepsCapacityCooldownEitherOrder(t *testing.T) {
+	capacity, quota := 2*time.Minute, 4*time.Minute
+	capacityResult := func(id string) Result {
+		return Result{AuthID: id, Provider: "codex", Model: codexReconcileModel, RetryAfter: &capacity,
+			Error: &Error{HTTPStatus: http.StatusTooManyRequests, Code: transientRateLimitErrorCode, Message: "selected model is at capacity"}}
+	}
+	quotaResult := func(id string) Result {
+		return Result{AuthID: id, Provider: "codex", Model: codexReconcileModel, RetryAfter: &quota,
+			Error: &Error{HTTPStatus: http.StatusTooManyRequests, Message: "The usage limit has been reached"}}
+	}
+	for _, order := range []string{"capacity then quota", "quota then capacity"} {
+		for _, restartFirst := range []bool{false, true} {
+			t.Run(order+map[bool]string{false: "/in memory", true: "/after restart"}[restartFirst], func(t *testing.T) {
+				ctx := context.Background()
+				cfg := &config.Config{AuthDir: t.TempDir()}
+				cfg.Codex.ModelLevelCooling = true
+				store := &codexReconcileStore{CooldownStateStore: NewFileCooldownStateStoreWithAuthDir(cfg.AuthDir, cfg.AuthDir)}
+				reg := registry.GetGlobalRegistry()
+				reg.RegisterClient(t.Name(), "codex", []*registry.ModelInfo{{ID: codexReconcileModel}, {ID: codexOtherModel}})
+				t.Cleanup(func() { reg.UnregisterClient(t.Name()) })
+				m, a := newCodexReconcileManager(t, cfg, store, newCodexReconcileAuth(t.Name()))
+				m.MarkResult(ctx, Result{AuthID: a.ID, Provider: "codex", Model: codexReconcileModel, Success: true})
+				first, second := capacityResult(a.ID), quotaResult(a.ID)
+				if order == "quota then capacity" {
+					first, second = second, first
+				}
+				m.MarkResult(ctx, first)
+				m.MarkResult(ctx, second)
+				if restartFirst {
+					m = codexRestart(t, cfg, store, a.ID)
+				}
+				codexExpectReconcile(t, m, a, codexHeadroomUsage, "blocked", false)
+				reloaded := codexRestart(t, cfg, store, a.ID)
+				if _, errExecute := reloaded.Execute(ctx, []string{"codex"}, executor.Request{Model: codexReconcileModel}, executor.Options{}); errExecute == nil {
+					t.Fatal("durable capacity cooldown was deleted")
+				}
+			})
+		}
+	}
+}
