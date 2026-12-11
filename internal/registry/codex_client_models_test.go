@@ -41,7 +41,7 @@ func TestEmbeddedCodexClientModelsCatalogIncludesGPT62AndKeepsOlderModels(t *tes
 		slugs[model.Slug] = true
 	}
 	for _, slug := range []string{
-		"gpt-6.2-astra", "gpt-6.2-sol",
+		"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol",
 		"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6-chat-thinking",
 		"gpt-6.1-sol", "gpt-6.1-terra",
 		"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
@@ -77,7 +77,7 @@ func TestEmbeddedCodexClientModelsCatalogIncludesGPT62AndKeepsOlderModels(t *tes
 	}
 
 	// The client catalog may add client-only levels (such as ultra), so check the required efforts are present.
-	for _, slug := range []string{"gpt-6.2-astra", "gpt-6.2-sol"} {
+	for _, slug := range []string{"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"} {
 		levels := make(map[string]bool)
 		for _, level := range CodexClientModelThinkingLevels(slug) {
 			levels[level] = true
