@@ -7,6 +7,8 @@ func TestLookupStaticModelInfoClaudeVariantsUseCatalogEntry(t *testing.T) {
 		id     string
 		family string
 	}{
+		{id: "claude-opus-5-6[1m]", family: "claude-opus-5-6"},
+		{id: "claude-opus-5-6-20261221", family: "claude-opus-5-6"},
 		{id: "claude-opus-5-5[1m]", family: "claude-opus-5-5"},
 		{id: "claude-opus-5-5-20261001", family: "claude-opus-5-5"},
 		{id: "claude-opus-5-5-20261001[1m]", family: "claude-opus-5-5"},
