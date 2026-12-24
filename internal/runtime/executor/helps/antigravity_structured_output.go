@@ -10,7 +10,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
-var claude55Model = regexp.MustCompile(`^claude-(opus|sonnet)-5-5(?:-(high|reasoning))?(?:-[0-9]{8})?(?:\[[^\[\]]+\])?$`)
+// claude55Model matches Claude Opus/Sonnet 5.5 and 5.6, which reject forced tool use.
+var claude55Model = regexp.MustCompile(`^claude-(opus|sonnet)-5-(5|6)(?:-(high|reasoning))?(?:-[0-9]{8})?(?:\[[^\[\]]+\])?$`)
 
 // PrepareAntigravityClaudeStructuredOutput replaces native output schemas with
 // best-effort prompt instructions for Claude 5.5, which rejects forced tool use.
